@@ -168,3 +168,27 @@ label.f input, label.f select, label.f textarea { display: block; width: 100%; m
 .filter-sum { display: flex; gap: 8px; align-items: center; background: var(--brand-soft); color: var(--brand-dark);
   border-radius: 10px; padding: 8px 12px; margin-bottom: 10px; }
 .btn.grow { flex: 1; }
+
+/* Month by month stacked columns */
+.cols.stacked { position: relative; height: 150px; }
+.cols.stacked .c { padding-top: 0; }
+.cols.stacked .stack { width: 100%; max-width: 38px; display: flex; flex-direction: column; gap: 2px; overflow: hidden; border-radius: 4px 4px 0 0; }
+.cols.stacked .seg-part { width: 100%; min-height: 1px; }
+.cols.stacked .stack .seg-part:first-child { border-radius: 4px 4px 0 0; }
+.cols.stacked .c:not(.sel) .stack { opacity: .55; }
+.avg-line { position: absolute; left: 0; right: 0; border-top: 2px dashed #191919; pointer-events: none; }
+.avg-line span { position: absolute; left: 0; top: -17px; font-size: 11px; background: var(--surface); padding: 0 3px; color: var(--text); }
+.mtable { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }
+.mtable th { text-align: left; font-weight: 600; color: var(--text-2); font-size: 11px; padding: 4px 2px; border-bottom: 1px solid var(--line); }
+.mtable td { padding: 6px 2px; border-bottom: 1px solid var(--line); }
+.mtable td .sw { display: inline-block; margin-right: 6px; vertical-align: middle; }
+.mtable .num { text-align: right; white-space: nowrap; }
+.mtable tr.total td { font-weight: 700; border-bottom: 0; }
+/* Wealth */
+.wbars { margin-top: 12px; }
+.wrow { display: flex; align-items: center; gap: 8px; margin: 6px 0; font-size: 13px; }
+.wrow .wl { width: 48px; color: var(--text-2); }
+.wrow .track { flex: 1; margin-top: 0; }
+.wrow .wv { width: 110px; text-align: right; font-weight: 600; }
+.list-item .amt.debt { color: var(--bad-text); }
+nav#tabs button { font-size: 11px; }
