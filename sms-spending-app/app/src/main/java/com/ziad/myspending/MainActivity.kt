@@ -28,6 +28,7 @@ class MainActivity : Activity() {
 
     private lateinit var web: WebView
     private var pendingExport: String? = null
+    private var importForSheet = false
 
     companion object {
         private const val REQ_SMS = 1
@@ -112,7 +113,9 @@ class MainActivity : Activity() {
                 } catch (e: Exception) { null }
             }
             val arg = if (text == null) "null" else JSONObject.quote(text)
-            callJs("window.onImportDone && window.onImportDone($arg)")
+            if (importForSheet) callJs("window.onSheetFile && window.onSheetFile($arg)")
+            else callJs("window.onImportDone && window.onImportDone($arg)")
+            importForSheet = false
         }
     }
 
@@ -215,9 +218,24 @@ class MainActivity : Activity() {
             }
         }
 
+        /** Pick a CSV saved from Google Sheets (no internet: the file is read from the phone). */
+        @JavascriptInterface
+        fun pickSheetFile() {
+            runOnUiThread {
+                importForSheet = true
+                val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                }
+                @Suppress("DEPRECATION")
+                startActivityForResult(i, REQ_IMPORT)
+            }
+        }
+
         @JavascriptInterface
         fun importBackup() {
             runOnUiThread {
+                importForSheet = false
                 val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "*/*"

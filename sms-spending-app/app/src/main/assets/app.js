@@ -3,7 +3,7 @@
   'use strict';
   var P = window.SmsParser;
   var hasAndroid = typeof window.Android !== 'undefined';
-  var APP_VERSION = '1.0.5';  // shown in Settings (the installed version number comes from Android)
+  var APP_VERSION = '1.0.6';  // shown in Settings (the installed version number comes from Android)
 
   // ---------- Colors (validated categorical palette, fixed order) ----------
   var PALETTE = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647'];
@@ -105,6 +105,9 @@
     d.wealth = d.wealth || defaultWealth();
     d.wealth.targets = d.wealth.targets || { stocks: 50, gold: 30, usd: 20 };
     d.wealth.items = d.wealth.items || [];
+    d.bills = d.bills || [];
+    d.goals = d.goals || [];
+    d.plan = Object.assign({ income: 0, goalSavingsPct: 100 }, d.plan || {});
     if (!d.v || d.v < 2) {   // new home layout: charts at the top, text at the bottom
       d.settings.cards = CARD_IDS.slice();
       d.v = 2;
@@ -1044,7 +1047,7 @@
   function groupColor(g) { for (var i = 0; i < ASSET_GROUPS.length; i++) if (ASSET_GROUPS[i][0] === g) return ASSET_GROUPS[i][2]; return GRAY; }
   function pctOf(v, m) { return m > 0 ? (v / m * 100).toFixed(1) : 0; }
 
-  function renderWealth() {
+  function renderNetWorth() {
     var w = wealthTotals(), t = D.wealth.targets;
     var big = Math.max(w.assets, w.debts);
     var cover = w.debts > 0 ? w.assets / w.debts : null;
@@ -1088,7 +1091,9 @@
     debts.forEach(function (it) { html += itemRow(it, groupName(DEBT_GROUPS, it.group), '#ec4647'); });
     if (!debts.length) html += '<div class="list-item muted small">No debts yet. When you buy a plan item on installments, add it here.</div>';
     html += '</div><button class="btn ghost block" data-act="add-item" data-type="debt">+ Add a debt</button>';
-    html += '<p class="center tiny muted">You type these numbers in yourself. Tap any line to update it.</p>';
+    html += '<div class="card"><h2>Import from your Google Sheet<small>stays offline</small></h2><p class="small muted" style="margin:0 0 8px">In the Google Sheets app, open your sheet, tap ⋮ › Share & export › Save as › CSV. Then tap below and pick that file. Rows are matched to your assets and debts by name.</p>' +
+      '<button class="btn ghost block" data-act="import-sheet">Import a CSV file</button></div>';
+    html += '<p class="center tiny muted">You type these numbers in yourself, or import them. Tap any line to update it.</p>';
     view.innerHTML = html;
   }
 
@@ -1151,6 +1156,333 @@
     if (bad) { toast('Please type numbers'); return; }
     D.wealth.targets = t; save(); closeSheet(); render();
     toast(Math.round(sum) === 100 ? 'Plan saved' : 'Saved. Note: it adds up to ' + Math.round(sum) + '%, not 100%');
+  }
+
+  // ---------- Wealth sub-tabs: Net worth / Monthly bills / Forecast / Goals ----------
+  var BILL_TYPES = [['card', 'Credit card payment'], ['loan', 'Loan / installment'], ['rent', 'Rent'], ['sub', 'Subscription'], ['school', 'School / courses'], ['other', 'Other']];
+  function renderWealth() {
+    var t = UI.wTab || 'worth';
+    var seg = '<div class="seg wseg">' + [['worth', 'Net worth'], ['monthly', 'Monthly'], ['forecast', 'Forecast'], ['goals', 'Goals']].map(function (x) {
+      return '<button data-act="wtab" data-w="' + x[0] + '" class="' + (t === x[0] ? 'on' : '') + '">' + x[1] + '</button>';
+    }).join('') + '</div>';
+    if (t === 'monthly') view.innerHTML = seg + monthlyHtml();
+    else if (t === 'forecast') view.innerHTML = seg + forecastHtml();
+    else if (t === 'goals') view.innerHTML = seg + goalsHtml();
+    else { renderNetWorth(); view.innerHTML = seg + view.innerHTML; }
+  }
+
+  function monthKeyNum(k) { var p = k.split('-'); return (+p[0]) * 12 + (+p[1] - 1); }
+  function billActive(b, key) { return !b.endMonth || monthKeyNum(b.endMonth) >= monthKeyNum(key); }
+  function billEgp(b) { return (+b.amount || 0) * rate(b.currency || 'EGP'); }
+  function debtPayers() { return D.wealth.items.filter(function (it) { return it.type === 'debt' && +it.monthly > 0; }); }
+
+  function monthlyHtml() {
+    var cur = periodKey(Date.now());
+    var active = D.bills.filter(function (b) { return billActive(b, cur); });
+    var ended = D.bills.filter(function (b) { return !billActive(b, cur); });
+    var debts = debtPayers();
+    var total = active.reduce(function (a, b) { return a + billEgp(b); }, 0) + debts.reduce(function (a, d) { return a + (+d.monthly) * rate(d.currency || 'EGP'); }, 0);
+    var html = '<div class="card"><h2>Monthly expenses<small>every month</small></h2><div class="hero" style="font-size:28px">' + egpStr(total, 0) + '</div>' +
+      '<div class="hero-sub">≈ $' + fmt(usd(total), 0) + ' a month · used in your Forecast and Goals</div></div>';
+    html += '<div class="card" style="padding:2px 12px">';
+    if (!active.length && !debts.length) html += '<div class="list-item muted small">Add your credit card payments, loans, rent and subscriptions.</div>';
+    active.forEach(function (b) { html += billRow(b); });
+    debts.forEach(function (d) {
+      html += '<div class="list-item" data-act="edit-item" data-id="' + d.id + '"><span class="sw" style="background:#ec4647"></span><div class="grow"><div class="ellipsis">' + esc(d.name) +
+        '</div><div class="tiny muted">From your debts · ' + egpStr(itemEgp(d), 0) + ' still owed</div></div><div class="amt">' + curStr(+d.monthly, d.currency || 'EGP') + '</div></div>';
+    });
+    html += '</div><button class="btn block" data-act="add-bill">+ Add a monthly expense</button>';
+    if (ended.length) {
+      html += '<div class="day-h">Finished</div><div class="card" style="padding:2px 12px">';
+      ended.forEach(function (b) { html += billRow(b); });
+      html += '</div>';
+    }
+    html += '<p class="center tiny muted">When the bank SMS for one of these arrives, put it in a "Monthly expenses" or "Not spending" category, so the Forecast does not count it twice.</p>';
+    return html;
+  }
+  function billRow(b) {
+    var meta = groupName(BILL_TYPES, b.type) + (b.endMonth ? ' · until ' + periodLabelKey(b.endMonth) : ' · no end date') + (b.note ? ' · ' + esc(b.note) : '');
+    return '<div class="list-item" data-act="edit-bill" data-id="' + b.id + '"><span class="sw" style="background:#6a4ce2"></span><div class="grow"><div class="ellipsis">' + esc(b.name) +
+      '</div><div class="tiny muted">' + meta + '</div></div><div class="amt">' + curStr(+b.amount || 0, b.currency || 'EGP') + (b.currency && b.currency !== 'EGP' ? '<small>' + egpStr(billEgp(b), 0) + '</small>' : '') + '</div></div>';
+  }
+  function periodLabelKey(k) { var p = k.split('-'); return MONTHS[+p[1] - 1] + ' ' + p[0]; }
+
+  function openBillForm(b) {
+    var isNew = !b;
+    b = b || { name: '', amount: '', currency: 'EGP', type: 'card', endMonth: '', note: '' };
+    var curs = ['EGP', 'USD', 'EUR', 'GBP', 'SAR', 'AED'];
+    openSheet('<h3>' + (isNew ? 'Add a monthly expense' : esc(b.name)) + '</h3>' +
+      '<label class="f">Name<input id="b-name" value="' + esc(b.name) + '" placeholder="e.g. CIB credit card, Car loan"></label>' +
+      '<label class="f">Type<select id="b-type">' + BILL_TYPES.map(function (x) { return '<option value="' + x[0] + '"' + (x[0] === b.type ? ' selected' : '') + '>' + x[1] + '</option>'; }).join('') + '</select></label>' +
+      '<div class="row"><label class="f grow">Amount each month<input id="b-amount" inputmode="decimal" value="' + (b.amount ? esc(b.amount) : '') + '" placeholder="0"></label>' +
+      '<label class="f" style="width:100px">Currency<select id="b-cur">' + curs.map(function (c) { return '<option' + (c === (b.currency || 'EGP') ? ' selected' : '') + '>' + c + '</option>'; }).join('') + '</select></label></div>' +
+      '<label class="f">Last month you pay it (optional)<input id="b-end" type="month" value="' + esc(b.endMonth || '') + '"></label>' +
+      '<label class="f">Note (optional)<input id="b-note" value="' + esc(b.note || '') + '" placeholder="e.g. 12 of 24 paid"></label>' +
+      '<button class="btn block" data-act="save-bill">Save</button>' +
+      (isNew ? '' : '<div class="btns"><button class="btn danger small" data-act="del-bill">Delete</button></div>'),
+      { type: 'bill', id: isNew ? null : b.id });
+  }
+  function saveBill() {
+    var name = document.getElementById('b-name').value.trim();
+    var amount = P.parseNumber(document.getElementById('b-amount').value);
+    if (!name) { toast('Please type a name'); return; }
+    if (!(amount > 0)) { toast('Please type the monthly amount'); return; }
+    var b;
+    if (sheetCtx.id) b = D.bills.filter(function (x) { return x.id === sheetCtx.id; })[0];
+    else { b = { id: uid() }; D.bills.push(b); }
+    b.name = name; b.amount = amount; b.type = document.getElementById('b-type').value;
+    b.currency = document.getElementById('b-cur').value; b.endMonth = document.getElementById('b-end').value;
+    b.note = document.getElementById('b-note').value.trim();
+    save(); closeSheet(); render(); toast('Saved');
+  }
+
+  // ----- Forecast -----
+  // Your habits, from your sorted bank SMS: average income and average day-to-day spending
+  // (everything except "Monthly expenses" categories, which the Monthly list covers).
+  function habits() {
+    var cur = periodKey(Date.now()), inc = [], sp = [];
+    for (var i = 1; i <= 6; i++) {
+      var st = monthStats(shiftKey(cur, -i));
+      if (st.income > 0) inc.push(st.income);
+      var v = st.spent - (st.byKind.monthly || 0);
+      if (v > 0) sp.push(v);
+    }
+    var now = monthStats(cur), days = daysElapsed(cur), dim = daysInPeriod(cur);
+    var nowVar = now.spent - (now.byKind.monthly || 0);
+    var avg = function (a) { return a.reduce(function (x, y) { return x + y; }, 0) / a.length; };
+    var h = {
+      incomeAuto: inc.length ? avg(inc) : now.income, incomeMonths: inc.length,
+      spendAvg: sp.length ? avg(sp) : nowVar / days * dim, spendMonths: sp.length,
+      nowSpent: nowVar, nowDaily: nowVar / days, nowIncome: now.income, days: days, dim: dim
+    };
+    h.income = D.plan.income > 0 ? D.plan.income : h.incomeAuto;
+    h.daily = h.spendAvg / 30.4;
+    return h;
+  }
+
+  function forecast(months) {
+    var h = habits(), w = wealthTotals();
+    var cur = periodKey(Date.now());
+    var debts = debtPayers().map(function (d) { return { left: itemEgp(d), pay: (+d.monthly) * rate(d.currency || 'EGP') }; });
+    var net = w.net, rows = [];
+    for (var i = 0; i <= months; i++) {
+      var key = shiftKey(cur, i);
+      var frac = i === 0 ? Math.max(0, (h.dim - h.days) / h.dim) : 1;   // this month: only the days still to come
+      var bills = D.bills.filter(function (b) { return billActive(b, key); }).reduce(function (a, b) { return a + billEgp(b); }, 0);
+      var debtPay = 0;
+      debts.forEach(function (d) { var p = Math.min(d.pay, d.left); debtPay += p; });
+      var income = h.income, spend = h.spendAvg;
+      var cash = income - bills - debtPay - spend;        // money left over that month
+      // Paying a debt lowers what you owe by the same amount, so it does not lower net worth.
+      net += (cash + debtPay) * frac;
+      debts.forEach(function (d) { d.left -= Math.min(d.pay, d.left) * frac; });
+      rows.push({ key: key, income: income, bills: bills + debtPay, spend: spend, left: cash, net: net, partial: i === 0 });
+    }
+    return { h: h, w: w, rows: rows };
+  }
+
+  function forecastHtml() {
+    var f = forecast(12), h = f.h, w = f.w, r0 = f.rows[0], next = f.rows[1];
+    var html = '';
+    html += '<div class="card"><h2>Net worth now<small>assets − debts</small></h2><div class="hero">' + (w.net < 0 ? '−' : '') + egpStr(Math.abs(w.net), 0) + '</div>' +
+      '<div class="hero-sub">≈ $' + fmt(usd(w.net), 0) + ' · expected by end of ' + esc(periodLabelKey(r0.key)) + ': ' + egpStr(r0.net, 0) + '</div>' +
+      '<div class="stats3" style="grid-template-columns:1fr 1fr">' +
+      '<div class="stat"><div class="k">Monthly income</div><div class="v">' + egpStr(h.income, 0) + '</div><div class="v2">' + (D.plan.income > 0 ? 'typed by you' : h.incomeMonths ? 'average of ' + h.incomeMonths + ' month' + (h.incomeMonths > 1 ? 's' : '') : 'this month so far') + ' · <a href="#" data-act="edit-income">change</a></div></div>' +
+      '<div class="stat"><div class="k">Monthly expenses</div><div class="v">' + egpStr(next.bills, 0) + '</div><div class="v2">from the Monthly list</div></div>' +
+      '<div class="stat"><div class="k">Day-to-day spending</div><div class="v">' + egpStr(h.spendAvg, 0) + '</div><div class="v2">≈ ' + egpStr(h.daily, 0) + ' a day' + (h.spendMonths ? ', ' + h.spendMonths + '-month average' : '') + '</div></div>' +
+      '<div class="stat"><div class="k">Left each month</div><div class="v">' + (next.left < 0 ? '−' : '') + egpStr(Math.abs(next.left), 0) + '</div><div class="v2">≈ $' + fmt(usd(next.left), 0) + '</div></div>' +
+      '</div>' +
+      '<p class="tiny muted" style="margin:10px 0 0">This month so far: ' + egpStr(h.nowSpent, 0) + ' spent, ' + egpStr(h.nowDaily, 0) + ' a day' +
+      (h.nowDaily > h.daily * 1.1 ? ' <span class="tag bad">above your usual ' + egpStr(h.daily, 0) + '</span>' : h.nowDaily < h.daily * 0.9 ? ' <span class="tag good">below your usual</span>' : '') + '.</p></div>';
+
+    // chart: net worth over the next 12 months
+    var pts = f.rows, vals = pts.map(function (r) { return r.net; }).concat([w.net]);
+    var lo = Math.min.apply(null, vals.concat([0])), hi = Math.max.apply(null, vals.concat([1]));
+    var W = 340, H = 150, padL = 6, padR = 6, padT = 14, padB = 6;
+    var x = function (i) { return padL + i * (W - padL - padR) / (pts.length - 1); };
+    var y = function (v) { return padT + (hi - v) / (hi - lo || 1) * (H - padT - padB); };
+    var line = pts.map(function (r, i) { return (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(r.net).toFixed(1); }).join(' ');
+    var area = line + ' L' + x(pts.length - 1).toFixed(1) + ' ' + y(Math.max(lo, 0)).toFixed(1) + ' L' + x(0).toFixed(1) + ' ' + y(Math.max(lo, 0)).toFixed(1) + ' Z';
+    var sel = UI.fSel != null ? UI.fSel : pts.length - 1;
+    var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="fchart" preserveAspectRatio="none">' +
+      (lo < 0 ? '<line x1="0" x2="' + W + '" y1="' + y(0).toFixed(1) + '" y2="' + y(0).toFixed(1) + '" stroke="#9c9c9c" stroke-dasharray="4 3"/>' : '') +
+      '<path d="' + area + '" fill="#cce3fd" opacity=".6"/><path d="' + line + '" fill="none" stroke="#1b64be" stroke-width="2.5" stroke-linejoin="round"/>' +
+      pts.map(function (r, i) { return '<circle cx="' + x(i).toFixed(1) + '" cy="' + y(r.net).toFixed(1) + '" r="' + (i === sel ? 5 : 3) + '" fill="' + (i === sel ? '#0e3d7e' : '#1b64be') + '" stroke="#fff" stroke-width="2"/>'; }).join('') +
+      '</svg>';
+    var hits = '<div class="fhits">' + pts.map(function (r, i) { return '<div data-act="f-sel" data-i="' + i + '"></div>'; }).join('') + '</div>';
+    var s = pts[sel];
+    html += '<div class="card"><h2>Net worth forecast<small>next 12 months</small></h2><div class="fwrap">' + svg + hits + '</div>' +
+      '<div class="xlab">' + pts.map(function (r, i) { return '<span>' + (i % 2 === 0 ? MONTHS[+r.key.split('-')[1] - 1] : '') + '</span>'; }).join('') + '</div>' +
+      '<div class="chart-cap"><b>End of ' + esc(periodLabelKey(s.key)) + ':</b> ' + egpStr(s.net, 0) + ' (≈ $' + fmt(usd(s.net), 0) + '). Tap a point.</div>';
+    // table
+    html += '<table class="mtable"><thead><tr><th>Month</th><th class="num">In</th><th class="num">Bills</th><th class="num">Spending</th><th class="num">Net worth</th></tr></thead><tbody>' +
+      pts.slice(0, 7).map(function (r) {
+        return '<tr><td>' + MONTHS[+r.key.split('-')[1] - 1] + (r.partial ? '*' : '') + '</td><td class="num">' + fmtShort(r.income) + '</td><td class="num">' + fmtShort(r.bills) + '</td><td class="num">' + fmtShort(r.spend) + '</td><td class="num"><b>' + fmtShort(r.net) + '</b></td></tr>';
+      }).join('') + '</tbody></table>' +
+      '<p class="tiny muted" style="margin:6px 0 0">* This month counts only the days still to come. The forecast assumes your income and day-to-day spending stay at their averages, monthly expenses stop on their end month, and debt payments lower what you owe. Asset prices are kept as they are today.</p></div>';
+    return html;
+  }
+
+  function openIncomeForm() {
+    var h = habits();
+    openSheet('<h3>Monthly income for the forecast</h3><p class="small muted" style="margin-top:0">Leave it empty to use the average of your sorted income: ' + egpStr(h.incomeAuto, 0) + '.</p>' +
+      '<label class="f">Monthly income in EGP<input id="p-income" inputmode="decimal" value="' + (D.plan.income > 0 ? D.plan.income : '') + '" placeholder="Automatic"></label>' +
+      '<button class="btn block" data-act="save-income">Save</button>', { type: 'income' });
+  }
+
+  // ----- Goals: big purchases -----
+  function goalPlan() {
+    var f = forecast(1), w = f.w;
+    var monthly = Math.max(0, f.rows[1].left);
+    var pool = Math.max(0, w.assets) * (D.plan.goalSavingsPct / 100);
+    var totalPct = D.goals.reduce(function (a, g) { return a + (+g.pct || 0); }, 0);
+    var list = D.goals.map(function (g) {
+      var price = (+g.price || 0) * rate(g.currency || 'EGP');
+      var share = (+g.pct || 0) / 100;
+      var now = Math.min(price, pool * share);
+      var per = monthly * share;
+      var left = price - now;
+      var months = left <= 0 ? 0 : per > 0 ? Math.ceil(left / per) : null;
+      return { g: g, price: price, now: now, per: per, months: months, eta: months == null ? null : shiftKey(periodKey(Date.now()), months) };
+    });
+    return { list: list, monthly: monthly, pool: pool, totalPct: totalPct, w: w };
+  }
+
+  function goalsHtml() {
+    var gp = goalPlan();
+    var html = '<div class="card"><h2>Big purchases<small>saved from savings + future income</small></h2>' +
+      '<div class="stats3" style="grid-template-columns:1fr 1fr">' +
+      '<div class="stat"><div class="k">From current savings</div><div class="v">' + egpStr(gp.pool, 0) + '</div><div class="v2">' + D.plan.goalSavingsPct + '% of your assets · <a href="#" data-act="edit-goal-pool">change</a></div></div>' +
+      '<div class="stat"><div class="k">From income each month</div><div class="v">' + egpStr(gp.monthly, 0) + '</div><div class="v2">what is left after bills and spending</div></div></div>' +
+      (gp.totalPct > 100 ? '<div class="warn-note" style="margin-top:10px">Your goals add up to ' + Math.round(gp.totalPct) + '%. Keep the total at 100% or less.</div>'
+        : gp.totalPct < 100 && D.goals.length ? '<p class="tiny muted" style="margin:8px 0 0">' + Math.round(100 - gp.totalPct) + '% is not given to any goal yet.</p>' : '') + '</div>';
+    if (!D.goals.length) html += '<div class="card empty">No goals yet. Add something you want to buy, like a car or a trip, and give it a share (%).</div>';
+    gp.list.forEach(function (x) {
+      var p = x.price > 0 ? Math.min(100, x.now / x.price * 100) : 0;
+      var done = x.months === 0;
+      html += '<div class="card" data-act="edit-goal" data-id="' + x.g.id + '"><h2>' + esc(x.g.name) + '<small>' + (+x.g.pct || 0) + '% share</small></h2>' +
+        '<div class="row"><div class="grow"><b>' + egpStr(x.now, 0) + '</b> <span class="muted small">of ' + egpStr(x.price, 0) + (x.g.currency && x.g.currency !== 'EGP' ? ' (' + curStr(+x.g.price, x.g.currency) + ')' : '') + '</span></div>' +
+        '<span class="tag ' + (done ? 'good' : x.months == null ? 'bad' : 'info') + '">' + (done ? 'Ready to buy' : x.months == null ? 'No money left each month' : 'in ' + x.months + ' month' + (x.months > 1 ? 's' : '')) + '</span></div>' +
+        '<div class="track" style="margin-top:8px"><div class="fill" style="width:' + p.toFixed(1) + '%;background:#00b894"></div></div>' +
+        '<div class="sub small muted" style="margin-top:6px">' + (done ? 'Covered by your savings share.' : egpStr(x.per, 0) + ' a month from income' + (x.eta ? ' · ready around ' + esc(periodLabelKey(x.eta)) : '')) + '</div></div>';
+    });
+    html += '<button class="btn block" data-act="add-goal">+ Add a big purchase</button>' +
+      '<p class="center tiny muted">Each goal gets its share (%) of your current savings now, and the same share of what is left from your income every month.</p>';
+    return html;
+  }
+
+  function openGoalForm(g) {
+    var isNew = !g;
+    g = g || { name: '', price: '', currency: 'EGP', pct: '' };
+    openSheet('<h3>' + (isNew ? 'Add a big purchase' : esc(g.name)) + '</h3>' +
+      '<label class="f">What do you want to buy?<input id="g-name" value="' + esc(g.name) + '" placeholder="e.g. Car, Trip, Laptop"></label>' +
+      '<div class="row"><label class="f grow">Price<input id="g-price" inputmode="decimal" value="' + (g.price ? esc(g.price) : '') + '" placeholder="0"></label>' +
+      '<label class="f" style="width:100px">Currency<select id="g-cur">' + ['EGP', 'USD', 'EUR'].map(function (c) { return '<option' + (c === (g.currency || 'EGP') ? ' selected' : '') + '>' + c + '</option>'; }).join('') + '</select></label></div>' +
+      '<label class="f">Share for this goal (%)<input id="g-pct" inputmode="decimal" value="' + (g.pct ? esc(g.pct) : '') + '" placeholder="e.g. 40"></label>' +
+      '<button class="btn block" data-act="save-goal">Save</button>' +
+      (isNew ? '' : '<div class="btns"><button class="btn ghost small" data-act="del-goal" data-bought="1">I bought it</button><button class="btn danger small" data-act="del-goal">Delete</button></div>'),
+      { type: 'goal', id: isNew ? null : g.id });
+  }
+  function saveGoal() {
+    var name = document.getElementById('g-name').value.trim();
+    var price = P.parseNumber(document.getElementById('g-price').value);
+    var pct = P.parseNumber(document.getElementById('g-pct').value);
+    if (!name) { toast('Please type a name'); return; }
+    if (!(price > 0)) { toast('Please type the price'); return; }
+    if (!(pct >= 0)) pct = 0;
+    var g;
+    if (sheetCtx.id) g = D.goals.filter(function (x) { return x.id === sheetCtx.id; })[0];
+    else { g = { id: uid() }; D.goals.push(g); }
+    g.name = name; g.price = price; g.currency = document.getElementById('g-cur').value; g.pct = pct;
+    save(); closeSheet(); render();
+    var tot = D.goals.reduce(function (a, x) { return a + (+x.pct || 0); }, 0);
+    toast(tot > 100 ? 'Saved. Your goals add up to ' + Math.round(tot) + '%' : 'Saved');
+  }
+  function openGoalPool() {
+    openSheet('<h3>Savings used for goals</h3><p class="small muted" style="margin-top:0">How much of your current assets can go to your big purchases. 100% uses all of them; 0% means goals are paid only from future income.</p>' +
+      '<label class="f">Share of current assets (%)<input id="g-pool" inputmode="decimal" value="' + D.plan.goalSavingsPct + '"></label>' +
+      '<button class="btn block" data-act="save-goal-pool">Save</button>', { type: 'pool' });
+  }
+
+  // ----- Import from a CSV saved from Google Sheets -----
+  function parseCsv(text) {
+    var rows = [], row = [], cell = '', q = false;
+    text = String(text || '').replace(/^﻿/, '');
+    for (var i = 0; i < text.length; i++) {
+      var ch = text[i];
+      if (q) {
+        if (ch === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; }
+        else cell += ch;
+      } else if (ch === '"') q = true;
+      else if (ch === ',' || ch === ';' || ch === '\t') { row.push(cell); cell = ''; }
+      else if (ch === '\n' || ch === '\r') { if (ch === '\r' && text[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = ''; }
+      else cell += ch;
+    }
+    if (cell || row.length) { row.push(cell); rows.push(row); }
+    return rows;
+  }
+  function cellNumber(c) {
+    var t = P.normDigits(c || '').replace(/(EGP|USD|GBP|EUR|LE|L\.E\.|جم|جنيه|\$|£|€)/gi, '').trim();
+    if (!/\d/.test(t) || /[A-Za-z؀-ۿ]/.test(t)) return NaN;
+    return P.parseNumber(t);
+  }
+  function guessItem(label, rowText) {
+    var l = (label + ' ' + rowText).toLowerCase();
+    var debt = /loan|debt|owe|credit|installment|instal|قرض|قسط|دين|مديونية/.test(l);
+    var group = debt ? (/credit|card|بطاقة/.test(l) ? 'card' : 'installments')
+      : /gold|ذهب/.test(l) ? 'gold' : /btc|bitcoin|crypto|eth|usdt/.test(l) ? 'crypto'
+      : /ibkr|thndr|stock|share|etf|سهم|أسهم|اسهم/.test(l) ? 'stocks' : /usd|dollar|\$|دولار/.test(l) ? 'usd'
+      : /egp|cash|saving|certificate|deposit|شهادة|وديعة/.test(l) ? 'egp' : 'other';
+    return { type: debt ? 'debt' : 'asset', group: group };
+  }
+  window.onSheetFile = function (text) {
+    if (text == null) return;
+    var rows = parseCsv(text), found = [];
+    rows.forEach(function (r) {
+      var labelIdx = -1;
+      for (var i = 0; i < r.length; i++) { var c = (r[i] || '').trim(); if (c && isNaN(cellNumber(c))) { labelIdx = i; break; } }
+      if (labelIdx < 0) return;
+      var val = NaN;
+      for (var j = labelIdx + 1; j < r.length; j++) { var v = cellNumber(r[j]); if (!isNaN(v)) { val = v; break; } }
+      if (isNaN(val)) return;
+      var label = r[labelIdx].trim(), rowText = r.join(' ');
+      if (/^(total|sum|grand total|net worth|المجموع|الإجمالي|الاجمالي)$/i.test(label)) return;
+      var coins = /\b(btc|eth|usdt|sol|bnb|coins?|grams?|gm|g)\b|جرام/i.test(rowText.replace(label, ''));
+      var currency = /usd|\$|dollar|دولار/i.test(rowText) ? 'USD' : /gbp|£|pound|استرليني/i.test(rowText) ? 'GBP' : /eur|€/i.test(rowText) ? 'EUR' : 'EGP';
+      var match = D.wealth.items.filter(function (it) { return it.name.trim().toLowerCase() === label.toLowerCase(); })[0];
+      var g = guessItem(label, rowText);
+      found.push({ label: label, amount: Math.abs(val), currency: match && !/usd|\$|gbp|£|eur|€|egp|جم/i.test(rowText) ? (match.currency || 'EGP') : currency, match: match ? match.id : null, type: match ? match.type : g.type, group: match ? match.group : g.group, on: !coins, coins: coins });
+    });
+    if (!found.length) { toast('No name + number rows found in that file'); return; }
+    UI.importRows = found;
+    openImportSheet();
+  };
+  function openImportSheet() {
+    var rows = UI.importRows;
+    openSheet('<h3>Import from your sheet</h3><p class="small muted" style="margin-top:0">' + rows.length + ' rows found. Rows with the same name as one of your assets or debts update it; the rest are added as new. Untick anything you do not want.</p>' +
+      '<div class="card" style="padding:2px 4px;box-shadow:none;border:1px solid var(--line)">' + rows.map(function (r, i) {
+        var what = r.match ? 'Updates "' + esc(r.label) + '"' : 'New ' + (r.type === 'debt' ? 'debt · ' + groupName(DEBT_GROUPS, r.group) : 'asset · ' + groupName(ASSET_GROUPS, r.group));
+        if (r.coins) what += ' · <b>looks like coins or grams, not money</b>. Put its value in EGP or USD in the sheet';
+        return '<div class="list-item"><button class="cb-btn" data-act="imp-toggle" data-i="' + i + '">' + checkBox(r.on) + '</button><div class="grow"><div class="ellipsis">' + esc(r.label) + '</div><div class="tiny muted">' + what + '</div></div>' +
+          '<div class="amt">' + curStr(r.amount, r.currency) + '</div></div>';
+      }).join('') + '</div><button class="btn block" data-act="imp-do" style="margin-top:10px">Import ' + rows.filter(function (r) { return r.on; }).length + ' rows</button>', { type: 'import' });
+  }
+  function doImport() {
+    var n = 0;
+    UI.importRows.forEach(function (r) {
+      if (!r.on) return;
+      var it = r.match ? D.wealth.items.filter(function (x) { return x.id === r.match; })[0] : null;
+      if (!it) { it = { id: uid(), type: r.type, group: r.group, name: r.label, note: 'from sheet' }; D.wealth.items.push(it); }
+      it.amount = r.amount; it.currency = r.currency; it.updated = Date.now(); n++;
+    });
+    UI.importRows = null;
+    save(); closeSheet(); UI.wTab = 'worth'; render(); toast(n + ' updated from your sheet');
+  }
+  function pickSheet() {
+    if (hasAndroid) { window.Android.pickSheetFile(); return; }
+    var i = document.createElement('input'); i.type = 'file';
+    i.onchange = function () { var r = new FileReader(); r.onload = function () { window.onSheetFile(r.result); }; r.readAsText(i.files[0]); };
+    i.click();
   }
 
   // ---------- Settings ----------
@@ -1346,6 +1678,30 @@
         [].forEach.call(document.querySelectorAll('.swatch'), function (b) { b.classList.toggle('on', b === el); });
         break;
       case 'pick-account': document.getElementById('f-account').value = el.dataset.a; break;
+      case 'wtab': UI.wTab = el.dataset.w; UI.fSel = null; render(); window.scrollTo(0, 0); break;
+      case 'add-bill': openBillForm(null); break;
+      case 'edit-bill': openBillForm(D.bills.filter(function (x) { return x.id === el.dataset.id; })[0]); break;
+      case 'save-bill': saveBill(); break;
+      case 'del-bill':
+        if (el.dataset.confirm !== '1') { el.dataset.confirm = '1'; el.textContent = 'Tap again to delete'; break; }
+        D.bills = D.bills.filter(function (x) { return x.id !== sheetCtx.id; }); save(); closeSheet(); render(); break;
+      case 'f-sel': UI.fSel = +el.dataset.i; render(); break;
+      case 'edit-income': openIncomeForm(); break;
+      case 'save-income': { var iv = P.parseNumber(document.getElementById('p-income').value); D.plan.income = iv > 0 ? iv : 0; save(); closeSheet(); render(); toast('Saved'); break; }
+      case 'add-goal': openGoalForm(null); break;
+      case 'edit-goal': openGoalForm(D.goals.filter(function (x) { return x.id === el.dataset.id; })[0]); break;
+      case 'save-goal': saveGoal(); break;
+      case 'del-goal': {
+        var bought = el.dataset.bought === '1';
+        if (!bought && el.dataset.confirm !== '1') { el.dataset.confirm = '1'; el.textContent = 'Tap again to delete'; break; }
+        D.goals = D.goals.filter(function (x) { return x.id !== sheetCtx.id; }); save(); closeSheet(); render();
+        toast(bought ? 'Congrats! If you pay in installments, add it under Debts or Monthly.' : 'Deleted'); break;
+      }
+      case 'edit-goal-pool': openGoalPool(); break;
+      case 'save-goal-pool': { var gv = P.parseNumber(document.getElementById('g-pool').value); if (!(gv >= 0 && gv <= 100)) { toast('Use a number from 0 to 100'); break; } D.plan.goalSavingsPct = gv; save(); closeSheet(); render(); break; }
+      case 'import-sheet': pickSheet(); break;
+      case 'imp-toggle': UI.importRows[+el.dataset.i].on = !UI.importRows[+el.dataset.i].on; openImportSheet(); break;
+      case 'imp-do': doImport(); break;
       case 'month-sel': UI.monthSel = +el.dataset.i; render(); break;
       case 'go-wealth': UI.tab = 'wealth'; render(); window.scrollTo(0, 0); break;
       case 'add-item': openItemForm(null, el.dataset.type); break;

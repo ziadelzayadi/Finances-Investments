@@ -199,3 +199,10 @@ nav#tabs button { font-size: 11px; }
 .swatch.on { border-color: var(--surface); box-shadow: 0 0 0 3px var(--text); }
 .chips-row { margin: -2px 0 8px; }
 .chip.small-chip { font-size: 12px; padding: 4px 10px; }
+
+/* Wealth sub-tabs, forecast chart */
+.seg.wseg button { font-size: 13px; padding: 8px 4px; }
+.fwrap { position: relative; }
+.fchart { width: 100%; height: 150px; display: block; }
+.fhits { position: absolute; inset: 0; display: flex; }
+.fhits div { flex: 1; }
