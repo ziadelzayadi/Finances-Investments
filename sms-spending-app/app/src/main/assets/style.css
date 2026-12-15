@@ -192,3 +192,10 @@ label.f input, label.f select, label.f textarea { display: block; width: 100%; m
 .wrow .wv { width: 110px; text-align: right; font-weight: 600; }
 .list-item .amt.debt { color: var(--bad-text); }
 nav#tabs button { font-size: 11px; }
+
+/* Colour picker & paid-with chips */
+.swatches { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0 14px; }
+.swatch { width: 34px; height: 34px; border-radius: 50%; border: 3px solid transparent; box-shadow: 0 0 0 1px var(--line); padding: 0; }
+.swatch.on { border-color: var(--surface); box-shadow: 0 0 0 3px var(--text); }
+.chips-row { margin: -2px 0 8px; }
+.chip.small-chip { font-size: 12px; padding: 4px 10px; }

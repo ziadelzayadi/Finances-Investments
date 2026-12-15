@@ -3,7 +3,7 @@
   'use strict';
   var P = window.SmsParser;
   var hasAndroid = typeof window.Android !== 'undefined';
-  var APP_VERSION = '1.0.4';  // shown in Settings (the installed version number comes from Android)
+  var APP_VERSION = '1.0.5';  // shown in Settings (the installed version number comes from Android)
 
   // ---------- Colors (validated categorical palette, fixed order) ----------
   var PALETTE = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647'];
@@ -12,11 +12,16 @@
   var KINDS = {
     need:   { label: 'Need',          hint: 'Essentials: food at home, bills, transport, health' },
     want:   { label: 'Want',          hint: 'Nice to have: eating out, shopping, fun' },
+    monthly: { label: 'Monthly expenses', hint: 'Fixed every month: rent, installments, subscriptions' },
     other:  { label: 'Other spending', hint: 'Spending you do not want judged' },
     income: { label: 'Income',        hint: 'Salary, freelance, money you earned' },
+    invest: { label: 'Investments',   hint: 'Money put into stocks, gold, USD savings (not spending)' },
     none:   { label: 'Not spending',  hint: 'Moving your own money, paying your credit card bill' }
   };
-  var SPEND_KINDS = { need: 1, want: 1, other: 1 };
+  var SPEND_KINDS = { need: 1, want: 1, monthly: 1, other: 1 };
+  // Colours you can pick for a category
+  var COLORS = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647',
+    '#0e3d7e', '#8a5a00', '#00a888', '#b02728', '#e24d8b', '#9887ef', '#519ced', '#666666', '#9c9c9c'];
 
   // Charts first, text last.
   var CARD_IDS = ['summary', 'months', 'categories', 'trend', 'split', 'daily', 'wealth', 'merchants', 'health'];
@@ -56,7 +61,8 @@
     ];
     var spendIdx = 0;
     return {
-      v: 2,
+      v: 3,
+      accounts: ['Cash', "Parents' credit card"],
       categories: cats.map(function (c) {
         var color = SPEND_KINDS[c[1]] ? (PALETTE[spendIdx++] || GRAY) : GRAY;
         return { id: uid() + c[0].length, name: c[0], kind: c[1], budget: 0, color: color };
@@ -103,6 +109,8 @@
       d.settings.cards = CARD_IDS.slice();
       d.v = 2;
     }
+    if (d.v < 3) { d.settings.needFullScan = true; d.v = 3; }   // re-read old SMS with the improved reader
+    d.accounts = d.accounts || ['Cash', "Parents' credit card"];
     d.settings.cards = d.settings.cards.filter(function (c) { return CARD_IDS.indexOf(c) >= 0; });
     CARD_IDS.forEach(function (c) { if (d.settings.cards.indexOf(c) < 0) d.settings.cards.push(c); });
     return d;
@@ -181,7 +189,7 @@
   }
 
   function monthStats(key) {
-    var s = { spent: 0, income: 0, incomeUsd: 0, incomeEgpOnly: 0, unsortedIn: 0, unsorted: 0, byCat: {}, byKind: { need: 0, want: 0, other: 0, unsorted: 0 },
+    var s = { spent: 0, income: 0, incomeUsd: 0, incomeEgpOnly: 0, unsortedIn: 0, unsorted: 0, byCat: {}, byKind: { need: 0, want: 0, monthly: 0, other: 0, unsorted: 0 }, invested: 0,
       byMerchant: {}, byDay: {}, smallCount: 0, smallSum: 0, count: 0 };
     visibleTx().forEach(function (t) {
       if (periodKey(t.date) !== key) return;
@@ -194,6 +202,7 @@
         return;
       }
       if (k === null && t.dir === 'in') { s.unsortedIn += egp(t); return; }
+      if (k === 'invest') { s.invested += t.dir === 'out' ? egp(t) : -egp(t); return; }
       var a = spendAmount(t);
       if (!a) return;
       s.spent += a;
@@ -230,6 +239,7 @@
   function unsortedCount() { return visibleTx().filter(function (t) { return !t.cat; }).length; }
 
   function render() {
+    _avgMemo = {};
     document.getElementById('month-label').textContent = periodLabel(UI.month);
     document.querySelector('.month-bar').style.visibility = (UI.tab === 'home' || UI.tab === 'tx') ? 'visible' : 'hidden';
     var n = unsortedCount(), b = document.getElementById('sort-badge');
@@ -270,6 +280,16 @@
       '<div class="btns"><button class="btn ghost block" data-act="restore">Restore from a backup file</button></div>' +
       (hasAndroid ? '' : '<p class="tiny muted">Preview mode in a browser: sample messages will be used.</p>') +
       '</div>';
+  }
+
+  // Target per spending category: the number you typed, otherwise your 6-month average.
+  var _avgMemo = {};
+  function avgFor(key) { return _avgMemo[key] || (_avgMemo[key] = monthAverages(key)); }
+  function catTarget(c, key) {
+    if (!c || !SPEND_KINDS[c.kind]) return { v: 0, own: false };
+    if (c.budget > 0) return { v: c.budget, own: true };
+    var a = avgFor(key || UI.month);
+    return { v: a.n ? Math.round(Math.max(0, a.byCat[c.id] || 0)) : 0, own: false };
   }
 
   // Average spending per category over the (up to) 6 months before `key` that have spending.
@@ -341,13 +361,14 @@
         '<div class="stat"><div class="k">Debts</div><div class="v">' + egpStr(w.debts, 0) + '</div></div></div></div>';
     },
     summary: function (s) {
-      var left = s.income - s.spent;
+      var left = s.income - s.spent - s.invested;
       var incomeSub = s.incomeUsd ? '$' + fmt(s.incomeUsd) + (s.incomeEgpOnly ? ' + ' + egpStr(s.incomeEgpOnly, 0) : ' in dollars') : '≈ $' + fmt(usd(s.income), 0);
       return '<div class="card"><h2>Spent in ' + esc(periodLabel(UI.month)) + '<small>' + s.count + ' transactions</small></h2>' +
         '<div class="hero">' + egpStr(s.spent, 0) + '</div><div class="hero-sub">≈ $' + fmt(usd(s.spent), 0) + ' at ' + fmt(rate('USD'), 2) + ' EGP per $' +
           (function () { var a = monthAverages(UI.month); return a.n ? ' · average month ' + egpStr(a.total, 0) : ''; })() + '</div>' +
-        '<div class="stats3">' +
+        '<div class="stats3" style="grid-template-columns:1fr 1fr">' +
         '<div class="stat"><div class="k">Money in</div><div class="v">' + egpStr(s.income, 0) + '</div><div class="v2">' + incomeSub + '</div></div>' +
+        '<div class="stat"><div class="k">Invested</div><div class="v">' + egpStr(s.invested, 0) + '</div><div class="v2">≈ $' + fmt(usd(s.invested), 0) + '</div></div>' +
         '<div class="stat"><div class="k">Left over</div><div class="v">' + (left < 0 ? '−' : '') + egpStr(Math.abs(left), 0) + '</div><div class="v2">≈ $' + fmt(usd(left), 0) + '</div></div>' +
         '<div class="stat"><div class="k">Per day</div><div class="v">' + egpStr(s.spent / daysElapsed(UI.month), 0) + '</div><div class="v2">average</div></div>' +
         '</div>' +
@@ -369,31 +390,31 @@
         .filter(function (r) { return Math.abs(r.sum) > 0.004; })
         .sort(function (a, b) { return b.sum - a.sum; });
       // include categories that have a budget even with no spending
-      D.categories.forEach(function (c) { if (c.budget > 0 && SPEND_KINDS[c.kind] && !s.byCat[c.id]) rows.push({ id: c.id, sum: 0 }); });
+      D.categories.forEach(function (c) { if (catTarget(c).v > 0 && !s.byCat[c.id]) rows.push({ id: c.id, sum: 0 }); });
       if (!rows.length) return '<div class="card"><h2>Spending by category</h2><p class="muted small">No spending this month yet.</p></div>';
       var max = 0;
-      rows.forEach(function (r) { var c = catById(r.id); max = Math.max(max, r.sum, c && c.budget || 0); });
+      rows.forEach(function (r) { var c = catById(r.id); max = Math.max(max, r.sum, catTarget(c).v); });
       return '<div class="card"><h2>Spending by category<small>% of total</small></h2>' + rows.map(function (r) {
         var c = catById(r.id);
         var name = c ? c.name : 'Not sorted yet', color = c ? c.color : GRAY;
         var pct = s.spent > 0 ? Math.round(r.sum / s.spent * 100) : 0;
         var w = max > 0 ? Math.max(0, r.sum) / max * 100 : 0;
-        var bud = c && c.budget > 0 ? c.budget : 0;
+        var tg = catTarget(c), bud = tg.v;
         var sub = '';
         if (bud) {
           var p = r.sum / bud;
           var lvl = p > 1 ? 'bad' : p > 0.85 ? 'warn' : 'good';
           sub = '<div class="sub">' + (p > 1 ? egpStr(r.sum - bud, 0) + ' over' : egpStr(bud - r.sum, 0) + ' left') + ' of ' + egpStr(bud, 0) +
-            ' budget <span class="tag ' + lvl + '">' + Math.round(p * 100) + '%</span></div>';
+            (tg.own ? ' target' : ' target (6-month average)') + ' <span class="tag ' + lvl + '">' + Math.round(p * 100) + '%</span></div>';
         }
         return '<div class="cbar" data-act="cat-tx" data-id="' + esc(r.id) + '"><div class="top"><span class="n"><span class="sw" style="background:' + color + '"></span><span class="ellipsis">' + esc(name) +
           '</span></span><span><b>' + egpStr(r.sum, 0) + '</b> <span class="muted small">' + pct + '%</span></span></div>' +
           '<div class="track"><div class="fill" style="width:' + w.toFixed(1) + '%;background:' + color + '"></div>' +
           (bud ? '<div class="budget-mark" style="left:' + Math.min(99.5, bud / max * 100).toFixed(1) + '%"></div>' : '') + '</div>' + sub + '</div>';
-      }).join('') + (rows.some(function (r) { var c = catById(r.id); return c && c.budget; }) ? '<p class="tiny muted" style="margin:6px 0 0">The black tick on a bar is that category\'s monthly budget.</p>' : '') + '</div>';
+      }).join('') + (rows.some(function (r) { return catTarget(catById(r.id)).v; }) ? '<p class="tiny muted" style="margin:6px 0 0">The black tick on a bar is that category\'s monthly target. Unless you type your own in Categories, the target is your average of the last 6 months.</p>' : '') + '</div>';
     },
     split: function (s) {
-      var parts = [['need', 'Needs', '#257de0'], ['want', 'Wants', '#f47230'], ['other', 'Other', '#00b894'], ['unsorted', 'Not sorted', GRAY]];
+      var parts = [['need', 'Needs', '#257de0'], ['monthly', 'Monthly expenses', '#6a4ce2'], ['want', 'Wants', '#f47230'], ['other', 'Other', '#00b894'], ['unsorted', 'Not sorted', GRAY]];
       var tot = parts.reduce(function (a, p) { return a + Math.max(0, s.byKind[p[0]]); }, 0);
       if (tot <= 0) return '';
       return '<div class="card"><h2>Needs vs wants</h2><div class="split">' + parts.map(function (p) {
@@ -471,17 +492,17 @@
         text: 'Guide: keep wants under ' + Math.round(limit * 100) + '% (the 50/30/20 rule). Wants this month: ' + egpStr(s.byKind.want, 0) + '.' });
     }
     // 3. Budgets
-    var withBudget = D.categories.filter(function (c) { return c.budget > 0 && SPEND_KINDS[c.kind]; });
+    var withBudget = D.categories.filter(function (c) { return catTarget(c).v > 0; });
     if (withBudget.length) {
-      var over = withBudget.filter(function (c) { return (s.byCat[c.id] || 0) > c.budget; });
-      var near = withBudget.filter(function (c) { var v = s.byCat[c.id] || 0; return v <= c.budget && v > c.budget * 0.85; });
-      out.push({ title: over.length ? over.length + ' budget' + (over.length > 1 ? 's' : '') + ' gone over' : near.length ? 'Close to a budget limit' : 'All budgets on track',
+      var over = withBudget.filter(function (c) { return (s.byCat[c.id] || 0) > catTarget(c).v; });
+      var near = withBudget.filter(function (c) { var v = s.byCat[c.id] || 0, b = catTarget(c).v; return v <= b && v > b * 0.85; });
+      out.push({ title: over.length ? over.length + ' target' + (over.length > 1 ? 's' : '') + ' gone over' : near.length ? 'Close to a target' : 'All targets on track',
         level: over.length ? 'bad' : near.length ? 'warn' : 'good',
         text: over.length ? 'Over: ' + over.map(function (c) { return esc(c.name); }).join(', ') + '.'
           : near.length ? 'Above 85%: ' + near.map(function (c) { return esc(c.name); }).join(', ') + '.'
-          : withBudget.length + ' categor' + (withBudget.length > 1 ? 'ies' : 'y') + ' with a budget, none over.' });
+          : withBudget.length + ' categor' + (withBudget.length > 1 ? 'ies' : 'y') + ' with a target, none over.' });
     } else {
-      out.push({ title: 'No budgets set', level: 'info', text: 'Set a monthly budget on a category (Categories tab) to track it here.' });
+      out.push({ title: 'No targets yet', level: 'info', text: 'Targets appear once you have a month of sorted spending, or set your own in the Categories tab.' });
     }
     // 4. Pace vs last month
     var isCurrent = UI.month === periodKey(Date.now());
@@ -546,7 +567,7 @@
     return '<div class="list-item" data-act="open-tx" data-id="' + esc(t.id) + '">' +
       '<span class="sw" style="background:' + (c ? c.color : '#ddd') + '"></span>' +
       '<div class="grow"><div class="ellipsis">' + esc(t.merchant) + '</div><div class="tiny muted">' +
-      (c ? esc(c.name) : '<span class="chip sortme">Tap to sort</span>') + ' · ' + timeLabel(t.date) + ' · ' + esc(t.manual ? 'Cash / manual' : t.bank + (t.card ? ' ••' + t.card : '')) +
+      (c ? esc(c.name) : '<span class="chip sortme">Tap to sort</span>') + ' · ' + timeLabel(t.date) + ' · ' + esc(t.manual ? (t.account || 'Added by you') : t.bank + (t.card ? ' ••' + t.card : '')) +
       '</div></div><div class="amt' + (t.dir === 'in' ? ' in' : '') + '">' + amt + sub + '</div></div>';
   }
 
@@ -847,7 +868,7 @@
       '<div class="hero" style="font-size:26px;margin-top:6px">' + (t.dir === 'in' ? '+' : '−') + curStr(t.amount, t.currency) + '</div>' +
       (t.currency !== 'EGP' ? '<div class="hero-sub">= ' + egpStr(egp(t), 2) + ' at ' + fmt(rate(t.currency), 2) + ' EGP per ' + t.currency + ' (change the rate in Settings)</div>' : '') +
       '<div class="small muted" style="margin-top:6px">' + dayLabel(t.date) + ', ' + timeLabel(t.date) + ' · ' +
-      esc(t.manual ? 'Added by you' : t.bank + (t.card ? ' card ••' + t.card : '') + (t.cardType === 'credit' ? ' (credit card)' : t.cardType === 'debit' ? ' (debit card)' : '')) + '</div>' +
+      esc(t.manual ? 'Added by you' + (t.account ? ' · paid with ' + t.account : '') : t.bank + (t.card ? ' card ••' + t.card : '') + (t.cardType === 'credit' ? ' (credit card)' : t.cardType === 'debit' ? ' (debit card)' : '')) + '</div>' +
       '<div style="margin-top:12px"><b class="small">Category</b>' + (c ? '' : ' <span class="chip sortme">not sorted</span>') + '</div>' +
       catChips(t.cat, t.dir) +
       '<label class="check"><input type="checkbox" id="remember" ' + (t.manual ? '' : 'checked') + '> Always put ' + esc(t.merchant) + ' in this category</label>' +
@@ -873,11 +894,14 @@
     var dv = d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
     var curs = ['EGP', 'USD', 'EUR', 'GBP', 'SAR', 'AED'];
     openSheet('<h3>' + (isNew ? 'Add a transaction' : 'Fix transaction') + '</h3>' +
-      (isNew ? '<p class="small muted">For cash or anything without a bank SMS.</p>' : '') +
+      (isNew ? '<p class="small muted">For cash, another person\'s card, or anything without a bank SMS.</p>' : '') +
       '<div class="seg"><button data-act="form-dir" data-d="out" class="' + (t.dir === 'out' ? 'on' : '') + '">Money out</button><button data-act="form-dir" data-d="in" class="' + (t.dir === 'in' ? 'on' : '') + '">Money in</button></div>' +
       '<div class="row"><label class="f grow">Amount<input id="f-amount" inputmode="decimal" value="' + esc(t.amount) + '" placeholder="0"></label>' +
       '<label class="f" style="width:100px">Currency<select id="f-cur">' + curs.map(function (c) { return '<option' + (c === t.currency ? ' selected' : '') + '>' + c + '</option>'; }).join('') + '</select></label></div>' +
       '<label class="f">Place / description<input id="f-merchant" value="' + esc(t.merchant) + '" placeholder="e.g. Fruit market"></label>' +
+      ((isNew || t.manual) ? '<label class="f">Paid with<input id="f-account" list="acct-list" value="' + esc(t.account || (isNew ? 'Cash' : '')) + '" placeholder="e.g. Parents\' credit card"></label>' +
+        '<datalist id="acct-list">' + D.accounts.map(function (a) { return '<option value="' + esc(a) + '">'; }).join('') + '</datalist>' +
+        '<div class="chips-row">' + D.accounts.map(function (a) { return '<button class="chip small-chip" data-act="pick-account" data-a="' + esc(a) + '">' + esc(a) + '</button>'; }).join('') + '</div>' : '') +
       '<label class="f">Date<input id="f-date" type="date" value="' + dv + '"></label>' +
       '<button class="btn block" data-act="save-form">Save</button>',
       { type: 'form', id: isNew ? null : t.id, dir: t.dir });
@@ -892,12 +916,15 @@
     var now = new Date();
     var date = parts ? new Date(+parts[0], +parts[1] - 1, +parts[2], now.getHours(), now.getMinutes()).getTime() : Date.now();
     var cur = document.getElementById('f-cur').value;
+    var acEl = document.getElementById('f-account'), account = acEl ? acEl.value.trim() : '';
+    if (account && D.accounts.indexOf(account) < 0) D.accounts.push(account);
     var t;
     if (sheetCtx.id) {
       t = txById(sheetCtx.id);
       t.amount = amount; t.currency = cur; t.merchant = merchant; t.date = date; t.dir = sheetCtx.dir; t.edited = true;
+      if (t.manual) t.account = account;
     } else {
-      t = { id: 'm' + uid(), manual: true, dir: sheetCtx.dir, amount: amount, currency: cur, merchant: merchant, date: date, bank: '', card: '', cat: null };
+      t = { id: 'm' + uid(), manual: true, account: account, dir: sheetCtx.dir, amount: amount, currency: cur, merchant: merchant, date: date, bank: '', card: '', cat: null };
       t.cat = autoCat(t);
       D.tx.push(t);
     }
@@ -909,8 +936,8 @@
 
   // ---------- Categories ----------
   function renderCats() {
-    var groups = ['need', 'want', 'other', 'income', 'none'];
-    var html = '<p class="small muted" style="margin:2px 4px 10px">Your categories. Tap one to rename it, change its type, or set a monthly budget. The type decides how the healthy spending check judges it.</p>';
+    var groups = ['need', 'want', 'monthly', 'other', 'income', 'invest', 'none'];
+    var html = '<p class="small muted" style="margin:2px 4px 10px">Your categories. Tap one to rename it, change its type or colour, or set a monthly target. Spending categories get a target from your 6-month average unless you type your own.</p>';
     groups.forEach(function (k) {
       var list = D.categories.filter(function (c) { return c.kind === k; });
       html += '<div class="day-h">' + KINDS[k].label + '<span style="text-transform:none;font-weight:400"> · ' + KINDS[k].hint + '</span></div><div class="card" style="padding:2px 12px">';
@@ -918,7 +945,7 @@
       list.forEach(function (c) {
         var n = D.tx.filter(function (t) { return t.cat === c.id; }).length;
         html += '<div class="list-item" data-act="edit-cat" data-id="' + c.id + '"><span class="sw" style="background:' + c.color + '"></span><div class="grow">' + esc(c.name) +
-          '<div class="tiny muted">' + n + ' transaction' + (n === 1 ? '' : 's') + (c.budget > 0 ? ' · budget ' + egpStr(c.budget, 0) + ' a month' : '') + '</div></div><span class="muted">&rsaquo;</span></div>';
+          '<div class="tiny muted">' + n + ' transaction' + (n === 1 ? '' : 's') + (function () { var tg = catTarget(c, periodKey(Date.now())); return tg.v ? ' · target ' + egpStr(tg.v, 0) + (tg.own ? '' : ' (6-month avg)') : ''; })() + '</div></div><span class="muted">&rsaquo;</span></div>';
       });
       html += '</div>';
     });
@@ -952,12 +979,21 @@
       '<label class="f">Type<select id="c-kind">' + Object.keys(KINDS).map(function (k) {
         return '<option value="' + k + '"' + (k === c.kind ? ' selected' : '') + '>' + KINDS[k].label + ' – ' + KINDS[k].hint + '</option>';
       }).join('') + '</select></label>' +
-      '<label class="f">Monthly budget in EGP (optional)<input id="c-budget" inputmode="decimal" value="' + (c.budget > 0 ? c.budget : '') + '" placeholder="No budget"></label>' +
+      '<label class="f">Monthly target in EGP<input id="c-budget" inputmode="decimal" value="' + (c.budget > 0 ? c.budget : '') + '" placeholder="' + esc(autoHint(c)) + '"></label>' +
+      '<div class="small muted" style="margin-top:6px">Colour</div><div class="swatches">' + COLORS.map(function (col) {
+        return '<button class="swatch' + (col === (c.color || '') ? ' on' : '') + '" data-act="pick-color" data-c="' + col + '" style="background:' + col + '" aria-label="Colour"></button>';
+      }).join('') + '</div>' +
       '<button class="btn block" data-act="save-cat">Save</button>' +
       (isNew ? '' : '<div class="btns"><button class="btn danger small" data-act="del-cat">Delete category</button></div>'),
-      { type: 'cat', id: isNew ? null : c.id, back: fromPicker ? sheetCtx : null });
+      { type: 'cat', id: isNew ? null : c.id, back: fromPicker ? sheetCtx : null, color: c.color || '' });
   }
 
+  function autoHint(c) {
+    if (!c.id) return 'Leave empty: your 6-month average';
+    var a = avgFor(periodKey(Date.now()));
+    var v = a.n ? Math.round(Math.max(0, a.byCat[c.id] || 0)) : 0;
+    return v ? 'Leave empty to use your 6-month average: ' + fmt(v, 0) : 'Leave empty: your 6-month average';
+  }
   function nextColor(kind) {
     if (!SPEND_KINDS[kind]) return GRAY;
     var used = D.categories.map(function (c) { return c.color; });
@@ -974,10 +1010,11 @@
     var back = sheetCtx.back, c;
     if (sheetCtx.id) {
       c = catById(sheetCtx.id);
-      if (SPEND_KINDS[kind] && !SPEND_KINDS[c.kind] && c.color === GRAY) c.color = nextColor(kind);
+      if (sheetCtx.color) c.color = sheetCtx.color;
+      else if (SPEND_KINDS[kind] && !SPEND_KINDS[c.kind] && c.color === GRAY) c.color = nextColor(kind);
       c.name = name; c.kind = kind; c.budget = budget;
     } else {
-      c = { id: uid(), name: name, kind: kind, budget: budget, color: nextColor(kind) };
+      c = { id: uid(), name: name, kind: kind, budget: budget, color: sheetCtx.color || nextColor(kind) };
       D.categories.push(c);
     }
     save();
@@ -1304,6 +1341,11 @@
       case 'go-sort': UI.tab = 'tx'; UI.txMode = 'sort'; render(); window.scrollTo(0, 0); break;
       case 'txmode': UI.txMode = el.dataset.m; render(); break;
       case 'trend-sel': UI.trendSel = +el.dataset.i; render(); break;
+      case 'pick-color':
+        sheetCtx.color = el.dataset.c;
+        [].forEach.call(document.querySelectorAll('.swatch'), function (b) { b.classList.toggle('on', b === el); });
+        break;
+      case 'pick-account': document.getElementById('f-account').value = el.dataset.a; break;
       case 'month-sel': UI.monthSel = +el.dataset.i; render(); break;
       case 'go-wealth': UI.tab = 'wealth'; render(); window.scrollTo(0, 0); break;
       case 'add-item': openItemForm(null, el.dataset.type); break;
@@ -1463,6 +1505,10 @@
   // ---------- Start ----------
   load();
   UI.month = periodKey(Date.now());
-  if (D.settings.onboarded && (!hasAndroid || window.Android.hasSmsPermission())) scan(false);
+  if (D.settings.onboarded && (!hasAndroid || window.Android.hasSmsPermission())) {
+    var full = !!D.settings.needFullScan;
+    var added = scan(full);
+    if (full) { D.settings.needFullScan = false; save(); if (added) setTimeout(function () { toast(added + ' more bank message' + (added > 1 ? 's' : '') + ' found'); }, 400); }
+  }
   render();
 })();

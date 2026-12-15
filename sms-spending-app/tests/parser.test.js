@@ -27,6 +27,10 @@ t('Refund to debit card', 'تم إضافة مبلغ 99 جم إلى بطاقة ا
   { dir: 'in', amount: 99 });
 t('ATM', 'تم سحب مبلغ 2000 جم من بطاقة الخصم المباشر رقم 9876 من ATM CIB في 20/11 الرصيد 50 جم', 'CIB',
   { dir: 'out', amount: 2000, kind: 'cash' });
+t('CIB instant transfer out', 'يرجى العلم انه تم تنفيذ تحويل لحظي بمبلغ 1200.00 جم من حسابك المنتهي بـ ********1234 برقم مرجعي 9f00a1 بتاريخ 15-12-2026 17:40 للمزيد، برجاء الاتصال بـ 19666', 'CIB',
+  { dir: 'out', amount: 1200, currency: 'EGP', card: '1234', kind: 'transfer', merchant: 'Transfer out' });
+t('Instant transfer in', 'تم تنفيذ تحويل لحظي بمبلغ 750.00 جم إلى حسابك المنتهي بـ ********1234 بتاريخ 15-12-2026', 'CIB',
+  { dir: 'in', amount: 750, kind: 'transfer' });
 t('OTP ignored', 'رمز التحقق الخاص بك هو 123456 لعملية بمبلغ 500 جم', 'CIB', null);
 t('Declined ignored', 'تم رفض عملية بمبلغ 500 جم على بطاقتك رقم 1234', 'NBE', null);
 t('Promo ignored', 'خصم 20% على مشترياتك في رمضان', 'CIB', null);

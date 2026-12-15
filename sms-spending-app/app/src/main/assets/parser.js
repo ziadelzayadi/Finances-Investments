@@ -94,7 +94,16 @@
     var forDir = t.replace(/الخصم\s*المباشر|debit\s*card/gi, ' CARD ');
     var o = OUT_WORDS.exec(forDir), i = IN_WORDS.exec(forDir);
     var dir = null;
-    if (o && (!i || o.index <= i.index)) dir = 'out';
+    // Instant transfers (CIB "تم تنفيذ تحويل لحظي", InstaPay): direction comes from
+    // "from your account" vs "to your account".
+    if (/تحويل\s*لحظ[يى]|تم\s*تنفيذ\s*(?:تحويل|حوالة)|instapay|انستا\s*باي|instant\s+transfer/i.test(t)) {
+      var fromMine = /من\s*(?:حسابك|بطاقتك|حساب\s*رقم)|from\s+your\s+(?:account|card)/i.exec(t);
+      var toMine = /(?:إلى|الى|في|ل)\s*حسابك|to\s+your\s+(?:account|card)/i.exec(t);
+      if (fromMine && (!toMine || fromMine.index < toMine.index)) dir = 'out';
+      else if (toMine) dir = 'in';
+      else dir = 'out';
+    }
+    else if (o && (!i || o.index <= i.index)) dir = 'out';
     else if (i) dir = 'in';
     if (!dir) return null;
 
