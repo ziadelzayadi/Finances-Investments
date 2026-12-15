@@ -206,3 +206,17 @@ nav#tabs button { font-size: 11px; }
 .fchart { width: 100%; height: 150px; display: block; }
 .fhits { position: absolute; inset: 0; display: flex; }
 .fhits div { flex: 1; }
+
+/* v1.0.7: installments table and forecast like the sheet */
+.hscroll { overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 0 -4px; padding: 0 4px; }
+.mtable.wide { min-width: 100%; width: auto; }
+.mtable.wide th, .mtable.wide td { padding-left: 8px; white-space: nowrap; }
+.mtable.wide th:first-child, .mtable.wide td:first-child { padding-left: 2px; position: sticky; left: 0; background: var(--surface); }
+.mtable tr.sel td { background: var(--brand-soft); }
+.mtable tr.muted td { color: var(--text-2); }
+.mtable td.neg { color: var(--bad-text); } .mtable td.pos { color: var(--good-text); }
+.mtable tr[data-act] { cursor: pointer; }
+.cols.stacked.pairs .c { flex-direction: row; align-items: flex-end; justify-content: center; gap: 1px; }
+.cols.stacked.pairs .stack { max-width: 12px; }
+.cols.stacked.pairs .stack.in { opacity: 1; }
+.card.flat { padding: 2px 4px; box-shadow: none; border: 1px solid var(--line); }

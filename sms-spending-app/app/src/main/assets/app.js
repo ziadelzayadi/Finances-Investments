@@ -3,7 +3,7 @@
   'use strict';
   var P = window.SmsParser;
   var hasAndroid = typeof window.Android !== 'undefined';
-  var APP_VERSION = '1.0.6';  // shown in Settings (the installed version number comes from Android)
+  var APP_VERSION = '1.0.7';  // shown in Settings (the installed version number comes from Android)
 
   // ---------- Colors (validated categorical palette, fixed order) ----------
   var PALETTE = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2', '#ec4647'];
@@ -61,7 +61,7 @@
     ];
     var spendIdx = 0;
     return {
-      v: 3,
+      v: 4,
       accounts: ['Cash', "Parents' credit card"],
       categories: cats.map(function (c) {
         var color = SPEND_KINDS[c[1]] ? (PALETTE[spendIdx++] || GRAY) : GRAY;
@@ -107,12 +107,26 @@
     d.wealth.items = d.wealth.items || [];
     d.bills = d.bills || [];
     d.goals = d.goals || [];
-    d.plan = Object.assign({ income: 0, goalSavingsPct: 100 }, d.plan || {});
+    d.plan = Object.assign({ income: 0, spend: 0, goalSavingsPct: 100, nwGoalUsd: 0 }, d.plan || {});
+    d.plan.incomeBy = d.plan.incomeBy || {};
+    d.inst = d.inst || [];
+    d.sched = d.sched || null;
     if (!d.v || d.v < 2) {   // new home layout: charts at the top, text at the bottom
       d.settings.cards = CARD_IDS.slice();
       d.v = 2;
     }
     if (d.v < 3) { d.settings.needFullScan = true; d.v = 3; }   // re-read old SMS with the improved reader
+    if (d.v < 4) {   // debts with a monthly payment move to the new Installments tab
+      var nowN = (function () { var t = new Date(); return t.getFullYear() * 12 + t.getMonth(); })();
+      d.wealth.items = d.wealth.items.filter(function (it) {
+        if (it.type !== 'debt' || !(+it.monthly > 0) || !(+it.amount > 0)) return true;
+        var r = (it.currency || 'EGP') === 'EGP' ? 1 : (+d.settings.rates[it.currency] || 1);
+        var n = Math.ceil(it.amount / it.monthly), last = nowN + n - 1, y = Math.floor(last / 12), m = last % 12 + 1;
+        d.inst.push({ id: 'm' + it.id, name: it.name, account: '', total: it.amount * r, monthly: it.monthly * r, months: 0, lastMonth: y + '-' + (m < 10 ? '0' : '') + m, src: 'manual' });
+        return false;
+      });
+      d.v = 4;
+    }
     d.accounts = d.accounts || ['Cash', "Parents' credit card"];
     d.settings.cards = d.settings.cards.filter(function (c) { return CARD_IDS.indexOf(c) >= 0; });
     CARD_IDS.forEach(function (c) { if (d.settings.cards.indexOf(c) < 0) d.settings.cards.push(c); });
@@ -1031,21 +1045,87 @@
     render();
   }
 
-  // ---------- Wealth: assets & liabilities (typed in by you) ----------
-  function itemEgp(it) { return (+it.amount || 0) * rate(it.currency || 'EGP'); }
+  // ---------- Wealth: assets & liabilities (typed in by you, or imported from your sheet) ----------
+  // Asset "units": money (EGP, USD, ...) uses the rates in Settings. Grams, gold pounds and other units
+  // carry their own price per unit in EGP, like the Rate column of the Assets tab in your sheet.
+  var UNITS = [['g', 'grams'], ['gp', 'gold pounds'], ['unit', 'units / shares']];
+  var MONEY = ['EGP', 'USD', 'EUR', 'GBP', 'SAR', 'AED'];
+  function isUnit(c) { return c === 'g' || c === 'gp' || c === 'unit'; }
+  function unitName(c) { for (var i = 0; i < UNITS.length; i++) if (UNITS[i][0] === c) return UNITS[i][1]; return c; }
+  function itemEgp(it) { var c = it.currency || 'EGP'; return (+it.amount || 0) * (isUnit(c) ? (+it.unitRate || 0) : rate(c)); }
+
+  // ----- Installments (like the Installments tab of your sheet) -----
+  // Each line: what it is, who pays it (the "Bank account" column), total, monthly, number of months, last month.
+  function curKey() { return periodKey(Date.now()); }
+  function keyFromNum(n) { var y = Math.floor(n / 12), m = n % 12 + 1; return y + '-' + (m < 10 ? '0' : '') + m; }
+  function firstNum(it) { return it.months > 0 ? monthKeyNum(it.lastMonth) - it.months + 1 : -Infinity; }
+  function instPay(it, key) {   // what this line costs in that month
+    var n = monthKeyNum(key);
+    return it.lastMonth && n <= monthKeyNum(it.lastMonth) && n >= firstNum(it) ? (+it.monthly || 0) : 0;
+  }
+  function instLeft(it, key) {  // payments still to make, counting this month
+    if (!it.lastMonth) return 0;
+    var n = Math.max(monthKeyNum(key), firstNum(it));
+    return Math.max(0, monthKeyNum(it.lastMonth) - n + 1);
+  }
+  function instOwed(it) {
+    var v = instLeft(it, curKey()) * (+it.monthly || 0);
+    return +it.total > 0 ? Math.min(v, +it.total) : v;
+  }
+  function accName(a) { return (a || '').trim() || 'Not set'; }
+  function instAccounts() {
+    var seen = {}, list = [];
+    if (D.sched) D.sched.accounts.forEach(function (a) { if (!seen[a]) { seen[a] = 1; list.push(a); } });
+    D.inst.forEach(function (it) { var a = accName(it.account); if (!seen[a]) { seen[a] = 1; list.push(a); } });
+    return list;
+  }
+  function accColor(a) { var i = instAccounts().indexOf(a); return COLORS[(i < 0 ? 0 : i) % COLORS.length]; }
+  // Installments for one month, split by who pays. Your sheet's month-by-month table (G to P) wins for
+  // the months it covers; after that the app works it out from the lines.
+  function monthInst(key) {
+    var by = {}, total = 0, src = 'list';
+    var row = D.sched ? D.sched.rows.filter(function (r) { return r.key === key; })[0] : null;
+    if (row) {
+      src = 'sheet';
+      Object.keys(row.by).forEach(function (a) { if (row.by[a] > 0) { by[a] = row.by[a]; total += row.by[a]; } });
+      if (!total && row.total > 0) { by['Total'] = row.total; total = row.total; }
+    }
+    // lines you added by hand always count; lines from the sheet only when its table has no row for that month
+    D.inst.forEach(function (it) {
+      if (row && it.src === 'sheet') return;
+      var p = instPay(it, key); if (p > 0) { var a = accName(it.account); by[a] = (by[a] || 0) + p; total += p; }
+    });
+    return { by: by, total: total, src: src };
+  }
+  function instOwedTotal() { return D.inst.reduce(function (a, it) { return a + instOwed(it); }, 0); }
+  function schedOwed() {   // used only when you imported the month table without the lines
+    var n = monthKeyNum(curKey());
+    return D.sched ? D.sched.rows.filter(function (r) { return monthKeyNum(r.key) >= n; }).reduce(function (a, r) { return a + (r.total || 0); }, 0) : 0;
+  }
+  function liabilityInst() { return D.inst.length ? instOwedTotal() : schedOwed(); }
+  function debtFreeKey() {
+    var last = 0;
+    D.inst.forEach(function (it) { if (it.lastMonth && instOwed(it) > 0) last = Math.max(last, monthKeyNum(it.lastMonth)); });
+    if (D.sched) D.sched.rows.forEach(function (r) { if (r.total > 0 && monthKeyNum(r.key) >= monthKeyNum(curKey())) last = Math.max(last, monthKeyNum(r.key)); });
+    return last ? keyFromNum(last) : null;
+  }
+
   function wealthTotals() {
-    var w = { assets: 0, debts: 0, monthly: 0, byGroup: {} };
+    var w = { assets: 0, debts: 0, other: 0, inst: liabilityInst(), easy: 0, byGroup: {} };
     D.wealth.items.forEach(function (it) {
       var v = itemEgp(it);
-      if (it.type === 'asset') { w.assets += v; w.byGroup[it.group] = (w.byGroup[it.group] || 0) + v; }
-      else { w.debts += v; w.monthly += (+it.monthly || 0) * rate(it.currency || 'EGP'); }
+      if (it.type === 'asset') { w.assets += v; w.byGroup[it.group] = (w.byGroup[it.group] || 0) + v; if (it.easy) w.easy += v; }
+      else w.other += v;
     });
+    w.debts = w.other + w.inst;
+    w.monthly = monthInst(curKey()).total;
     w.net = w.assets - w.debts;
     return w;
   }
   function groupName(list, g) { for (var i = 0; i < list.length; i++) if (list[i][0] === g) return list[i][1]; return g; }
   function groupColor(g) { for (var i = 0; i < ASSET_GROUPS.length; i++) if (ASSET_GROUPS[i][0] === g) return ASSET_GROUPS[i][2]; return GRAY; }
   function pctOf(v, m) { return m > 0 ? (v / m * 100).toFixed(1) : 0; }
+  function signed(v) { return (v < 0 ? '−' : '') + egpStr(Math.abs(v), 0); }
 
   function renderNetWorth() {
     var w = wealthTotals(), t = D.wealth.targets;
@@ -1053,15 +1133,24 @@
     var cover = w.debts > 0 ? w.assets / w.debts : null;
     var lvl = w.debts === 0 ? (w.assets > 0 ? 'good' : 'info') : cover >= 1 ? 'good' : 'bad';
     var html = '<div class="card"><h2>Net worth<small>assets − debts</small></h2>' +
-      '<div class="hero">' + (w.net < 0 ? '−' : '') + egpStr(Math.abs(w.net), 0) + '</div><div class="hero-sub">≈ $' + fmt(usd(w.net), 0) + ' at ' + fmt(rate('USD'), 2) + ' EGP per $</div>' +
+      '<div class="hero">' + signed(w.net) + '</div><div class="hero-sub">≈ $' + fmt(usd(w.net), 0) + ' at ' + fmt(rate('USD'), 2) + ' EGP per $</div>' +
       '<div class="wbars">' +
       '<div class="wrow"><span class="wl">Assets</span><div class="track"><div class="fill" style="width:' + pctOf(w.assets, big) + '%;background:#257de0"></div></div><span class="wv">' + egpStr(w.assets, 0) + '</span></div>' +
       '<div class="wrow"><span class="wl">Debts</span><div class="track"><div class="fill" style="width:' + pctOf(w.debts, big) + '%;background:#ec4647"></div></div><span class="wv">' + egpStr(w.debts, 0) + '</span></div>' +
       '</div>' +
-      '<div class="ind" style="border-top:1px solid var(--line);margin-top:10px"><div class="dot ' + lvl + '">' + { good: '✓', bad: '✕', info: 'i' }[lvl] + '</div><div class="grow"><div class="t">' +
+      '<div class="stats3" style="grid-template-columns:1fr 1fr">' +
+      '<div class="stat"><div class="k">Net worth in $</div><div class="v">' + (w.net < 0 ? '−' : '') + '$' + fmt(Math.abs(usd(w.net)), 0) + '</div></div>' +
+      '<div class="stat"><div class="k">Easy to sell</div><div class="v">$' + fmt(usd(w.easy), 0) + '</div><div class="v2">' + egpStr(w.easy, 0) + '</div></div></div>';
+    var goal = +D.plan.nwGoalUsd || 0;
+    if (goal > 0) {
+      var prog = Math.max(0, usd(w.net) / goal * 100);
+      html += '<div class="cbar" style="margin-top:12px"><div class="top"><span class="n">Goal $' + fmt(goal, 0) + ' <span class="muted small">(' + egpStr(goal * rate('USD'), 0) + ')</span></span><span><b>' + prog.toFixed(1) + '%</b></span></div>' +
+        '<div class="track"><div class="fill" style="width:' + Math.min(100, prog).toFixed(1) + '%;background:#00b894"></div></div><div class="sub"><a href="#" data-act="edit-nwgoal">change goal</a></div></div>';
+    } else html += '<p class="small" style="margin:10px 0 0"><a href="#" data-act="edit-nwgoal">+ Set a net worth goal</a></p>';
+    html += '<div class="ind" style="border-top:1px solid var(--line);margin-top:10px"><div class="dot ' + lvl + '">' + { good: '✓', bad: '✕', info: 'i' }[lvl] + '</div><div class="grow"><div class="t">' +
       (w.debts === 0 ? 'No debts entered' : cover >= 1 ? 'Assets cover your debts ' + cover.toFixed(1) + '×' : 'Debts are bigger than assets') +
       '<span class="tag ' + lvl + '">' + { good: 'Healthy', bad: 'Unhealthy', info: 'Info' }[lvl] + '</span></div><div class="d">Goal: keep assets above debts.' +
-      (w.monthly ? ' Debt payments: ' + egpStr(w.monthly, 0) + ' a month.' : '') + '</div></div></div></div>';
+      (w.debts > w.assets && debtFreeKey() ? ' See the Forecast tab for the month it turns around.' : '') + '</div></div></div></div>';
 
     var planTotal = (w.byGroup.stocks || 0) + (w.byGroup.gold || 0) + (w.byGroup.usd || 0);
     html += '<div class="card"><h2>Your split vs your plan<small><a href="#" data-act="edit-targets">change plan</a></small></h2>';
@@ -1087,22 +1176,32 @@
     html += '</div><button class="btn ghost block" data-act="add-item" data-type="asset">+ Add an asset</button>';
 
     html += '<div class="day-h">Debts</div><div class="card" style="padding:2px 12px">';
+    var nInst = D.inst.filter(function (it) { return instOwed(it) > 0; }).length;
+    if (w.inst > 0) html += '<div class="list-item" data-act="wtab" data-w="inst"><span class="sw" style="background:#ec4647"></span><div class="grow"><div class="ellipsis">Installments</div><div class="tiny muted">' +
+      (nInst ? nInst + ' still running · ' : '') + egpStr(w.monthly, 0) + ' this month · see the Installments tab</div></div><div class="amt debt">' + egpStr(w.inst, 0) + '</div></div>';
     var debts = D.wealth.items.filter(function (it) { return it.type === 'debt'; });
     debts.forEach(function (it) { html += itemRow(it, groupName(DEBT_GROUPS, it.group), '#ec4647'); });
-    if (!debts.length) html += '<div class="list-item muted small">No debts yet. When you buy a plan item on installments, add it here.</div>';
-    html += '</div><button class="btn ghost block" data-act="add-item" data-type="debt">+ Add a debt</button>';
-    html += '<div class="card"><h2>Import from your Google Sheet<small>stays offline</small></h2><p class="small muted" style="margin:0 0 8px">In the Google Sheets app, open your sheet, tap ⋮ › Share & export › Save as › CSV. Then tap below and pick that file. Rows are matched to your assets and debts by name.</p>' +
-      '<button class="btn ghost block" data-act="import-sheet">Import a CSV file</button></div>';
-    html += '<p class="center tiny muted">You type these numbers in yourself, or import them. Tap any line to update it.</p>';
+    if (!debts.length && !(w.inst > 0)) html += '<div class="list-item muted small">No debts yet. Installments go in the Installments tab.</div>';
+    html += '</div><button class="btn ghost block" data-act="add-item" data-type="debt">+ Add another debt</button>';
+    html += importCard();
+    html += '<p class="center tiny muted">You type these numbers in yourself, or import them from your sheet. Tap any line to update it.</p>';
     view.innerHTML = html;
+  }
+  function importCard() {
+    return '<div class="card"><h2>Import from your Google Sheet<small>stays offline</small></h2><p class="small muted" style="margin:0 0 8px">In the Google Sheets app, open the <b>Installments</b> or <b>Assets</b> tab, tap ⋮ › Share & export › Save as › CSV. Then tap below and pick that file. Do it once for each tab.</p>' +
+      '<button class="btn ghost block" data-act="import-sheet">Import a CSV file</button></div>';
   }
 
   function itemRow(it, groupLabel, color) {
     var cur = it.currency || 'EGP';
-    var main = cur === 'EGP' ? egpStr(+it.amount || 0, 0) : curStr(+it.amount || 0, cur);
-    var sub = cur !== 'EGP' ? '<small>' + egpStr(itemEgp(it), 0) + '</small>' : (it.type === 'asset' ? '<small>≈ $' + fmt(usd(itemEgp(it)), 0) + '</small>' : '');
+    var main, sub;
+    if (isUnit(cur)) { main = egpStr(itemEgp(it), 0); sub = '<small>' + fmt(+it.amount || 0) + ' ' + unitName(cur) + ' × ' + fmt(+it.unitRate || 0) + '</small>'; }
+    else {
+      main = cur === 'EGP' ? egpStr(+it.amount || 0, 0) : curStr(+it.amount || 0, cur);
+      sub = cur !== 'EGP' ? '<small>' + egpStr(itemEgp(it), 0) + '</small>' : (it.type === 'asset' ? '<small>≈ $' + fmt(usd(itemEgp(it)), 0) + '</small>' : '');
+    }
     var d = it.updated ? new Date(it.updated) : null;
-    var meta = groupLabel + (it.note ? ' · ' + esc(it.note) : '') + (it.monthly ? ' · ' + fmt(+it.monthly) + ' ' + cur + ' a month' : '') +
+    var meta = groupLabel + (it.easy ? ' · easy to sell' : '') + (it.note ? ' · ' + esc(it.note) : '') +
       (d ? ' · updated ' + d.getDate() + ' ' + MONTHS[d.getMonth()] : ' · tap to fill in');
     return '<div class="list-item" data-act="edit-item" data-id="' + it.id + '"><span class="sw" style="background:' + color + '"></span><div class="grow"><div class="ellipsis">' + esc(it.name) +
       '</div><div class="tiny muted">' + meta + '</div></div><div class="amt' + (it.type === 'debt' ? ' debt' : '') + '">' + main + sub + '</div></div>';
@@ -1110,16 +1209,20 @@
 
   function openItemForm(it, type) {
     var isNew = !it;
-    it = it || { type: type, group: type === 'asset' ? 'stocks' : 'installments', name: '', amount: '', currency: 'EGP', note: '', monthly: '' };
-    var groups = it.type === 'asset' ? ASSET_GROUPS : DEBT_GROUPS;
-    var curs = ['EGP', 'USD', 'EUR', 'GBP', 'SAR', 'AED'];
+    it = it || { type: type, group: type === 'asset' ? 'stocks' : 'card', name: '', amount: '', currency: 'EGP', note: '' };
+    var groups = it.type === 'asset' ? ASSET_GROUPS : DEBT_GROUPS.filter(function (g) { return g[0] !== 'installments' || it.group === 'installments'; });
+    var cur = it.currency || 'EGP';
+    var opts = MONEY.map(function (c) { return '<option value="' + c + '"' + (c === cur ? ' selected' : '') + '>' + c + '</option>'; }).join('') +
+      (it.type === 'asset' ? UNITS.map(function (u) { return '<option value="' + u[0] + '"' + (u[0] === cur ? ' selected' : '') + '>' + u[1] + '</option>'; }).join('') : '');
     openSheet('<h3>' + (isNew ? (it.type === 'asset' ? 'Add an asset' : 'Add a debt') : esc(it.name)) + '</h3>' +
-      '<label class="f">Name<input id="w-name" value="' + esc(it.name) + '" placeholder="' + (it.type === 'asset' ? 'e.g. Gold bars' : 'e.g. Car installments') + '"></label>' +
+      '<label class="f">Name<input id="w-name" value="' + esc(it.name) + '" placeholder="' + (it.type === 'asset' ? 'e.g. Gold grams, IBKR' : 'e.g. Credit card balance') + '"></label>' +
       '<label class="f">Type<select id="w-group">' + groups.map(function (g) { return '<option value="' + g[0] + '"' + (g[0] === it.group ? ' selected' : '') + '>' + g[1] + '</option>'; }).join('') + '</select></label>' +
-      '<div class="row"><label class="f grow">' + (it.type === 'asset' ? 'Value now' : 'Amount still owed') + '<input id="w-amount" inputmode="decimal" value="' + (it.amount ? esc(it.amount) : '') + '" placeholder="0"></label>' +
-      '<label class="f" style="width:100px">Currency<select id="w-cur">' + curs.map(function (c) { return '<option' + (c === (it.currency || 'EGP') ? ' selected' : '') + '>' + c + '</option>'; }).join('') + '</select></label></div>' +
-      (it.type === 'debt' ? '<label class="f">Monthly payment (optional)<input id="w-monthly" inputmode="decimal" value="' + (it.monthly ? esc(it.monthly) : '') + '" placeholder="0"></label>' : '') +
-      '<label class="f">Note (optional)<input id="w-note" value="' + esc(it.note || '') + '" placeholder="' + (it.type === 'asset' ? 'e.g. 20 g, 21k' : 'e.g. ends Dec 2027') + '"></label>' +
+      '<div class="row"><label class="f grow">' + (it.type === 'asset' ? 'Amount' : 'Amount still owed') + '<input id="w-amount" inputmode="decimal" value="' + (it.amount ? esc(it.amount) : '') + '" placeholder="0"></label>' +
+      '<label class="f" style="width:120px">' + (it.type === 'asset' ? 'In' : 'Currency') + '<select id="w-cur">' + opts + '</select></label></div>' +
+      (it.type === 'asset' ? '<label class="f" id="w-rate-wrap"' + (isUnit(cur) ? '' : ' hidden') + '>Price of 1 unit in EGP (the Rate column)<input id="w-rate" inputmode="decimal" value="' + (it.unitRate ? esc(it.unitRate) : '') + '" placeholder="e.g. price of 1 gram"></label>' +
+        '<div class="toggle-row"><span>Easy to sell<br><span class="tiny muted">counts in "Easy to sell"</span></span><input type="checkbox" id="w-easy"' + (it.easy ? ' checked' : '') + '></div>'
+        : '<p class="tiny muted">Paying it every month for a set number of months? Add it in the Installments tab instead, so the forecast counts it down.</p>') +
+      '<label class="f">Note (optional)<input id="w-note" value="' + esc(it.note || '') + '" placeholder="' + (it.type === 'asset' ? 'e.g. 21k' : '') + '"></label>' +
       '<button class="btn block" data-act="save-item">Save</button>' +
       (isNew ? '' : '<div class="btns"><button class="btn danger small" data-act="del-item">Delete</button></div>'),
       { type: 'item', id: isNew ? null : it.id, itemType: it.type });
@@ -1131,14 +1234,19 @@
     var amtRaw = document.getElementById('w-amount').value;
     var amount = P.parseNumber(amtRaw);
     if (amtRaw.trim() && !(amount >= 0)) { toast('The amount is not a number'); return; }
-    var mEl = document.getElementById('w-monthly');
-    var monthly = mEl ? P.parseNumber(mEl.value) : 0;
+    var cur = document.getElementById('w-cur').value;
+    var unitRate = 0;
+    if (isUnit(cur)) {
+      unitRate = P.parseNumber(document.getElementById('w-rate').value);
+      if (!(unitRate > 0)) { toast('Please type the price of 1 unit in EGP'); return; }
+    }
     var it;
     if (sheetCtx.id) it = D.wealth.items.filter(function (x) { return x.id === sheetCtx.id; })[0];
     else { it = { id: uid(), type: sheetCtx.itemType }; D.wealth.items.push(it); }
     it.name = name; it.group = document.getElementById('w-group').value; it.amount = amount > 0 ? amount : 0;
-    it.currency = document.getElementById('w-cur').value; it.note = document.getElementById('w-note').value.trim();
-    if (it.type === 'debt') it.monthly = monthly > 0 ? monthly : 0;
+    it.currency = cur; it.note = document.getElementById('w-note').value.trim();
+    if (isUnit(cur)) it.unitRate = unitRate; else delete it.unitRate;
+    var e = document.getElementById('w-easy'); if (e) it.easy = e.checked;
     it.updated = Date.now();
     save(); closeSheet(); render(); toast('Saved');
   }
@@ -1157,67 +1265,146 @@
     D.wealth.targets = t; save(); closeSheet(); render();
     toast(Math.round(sum) === 100 ? 'Plan saved' : 'Saved. Note: it adds up to ' + Math.round(sum) + '%, not 100%');
   }
+  function openNwGoal() {
+    openSheet('<h3>Net worth goal</h3><p class="small muted" style="margin-top:0">Like the Goal $ line in your Assets tab. Leave empty to hide it.</p>' +
+      '<label class="f">Goal in US dollars<input id="nw-goal" inputmode="decimal" value="' + (D.plan.nwGoalUsd > 0 ? D.plan.nwGoalUsd : '') + '" placeholder="e.g. 100000"></label>' +
+      '<button class="btn block" data-act="save-nwgoal">Save</button>', { type: 'nwgoal' });
+  }
 
-  // ---------- Wealth sub-tabs: Net worth / Monthly bills / Forecast / Goals ----------
+  // ---------- Wealth sub-tabs: Net worth / Installments / Forecast / Goals ----------
   var BILL_TYPES = [['card', 'Credit card payment'], ['loan', 'Loan / installment'], ['rent', 'Rent'], ['sub', 'Subscription'], ['school', 'School / courses'], ['other', 'Other']];
   function renderWealth() {
     var t = UI.wTab || 'worth';
-    var seg = '<div class="seg wseg">' + [['worth', 'Net worth'], ['monthly', 'Monthly'], ['forecast', 'Forecast'], ['goals', 'Goals']].map(function (x) {
+    if (t === 'monthly') t = 'inst';
+    var seg = '<div class="seg wseg">' + [['worth', 'Net worth'], ['inst', 'Installments'], ['forecast', 'Forecast'], ['goals', 'Goals']].map(function (x) {
       return '<button data-act="wtab" data-w="' + x[0] + '" class="' + (t === x[0] ? 'on' : '') + '">' + x[1] + '</button>';
     }).join('') + '</div>';
-    if (t === 'monthly') view.innerHTML = seg + monthlyHtml();
+    if (t === 'inst') view.innerHTML = seg + instHtml();
     else if (t === 'forecast') view.innerHTML = seg + forecastHtml();
     else if (t === 'goals') view.innerHTML = seg + goalsHtml();
     else { renderNetWorth(); view.innerHTML = seg + view.innerHTML; }
   }
 
-  function monthKeyNum(k) { var p = k.split('-'); return (+p[0]) * 12 + (+p[1] - 1); }
+  function monthKeyNum(k) { var p = String(k).split('-'); return (+p[0]) * 12 + (+p[1] - 1); }
   function billActive(b, key) { return !b.endMonth || monthKeyNum(b.endMonth) >= monthKeyNum(key); }
   function billEgp(b) { return (+b.amount || 0) * rate(b.currency || 'EGP'); }
-  function debtPayers() { return D.wealth.items.filter(function (it) { return it.type === 'debt' && +it.monthly > 0; }); }
+  function billsFor(key) { return D.bills.filter(function (b) { return billActive(b, key); }).reduce(function (a, b) { return a + billEgp(b); }, 0); }
+  function periodLabelKey(k) { var p = k.split('-'); return MONTHS[+p[1] - 1] + ' ' + p[0]; }
+  function shortKey(k) { var p = k.split('-'); return MONTHS[+p[1] - 1] + ' ' + p[0].slice(2); }
 
-  function monthlyHtml() {
-    var cur = periodKey(Date.now());
-    var active = D.bills.filter(function (b) { return billActive(b, cur); });
-    var ended = D.bills.filter(function (b) { return !billActive(b, cur); });
-    var debts = debtPayers();
-    var total = active.reduce(function (a, b) { return a + billEgp(b); }, 0) + debts.reduce(function (a, d) { return a + (+d.monthly) * rate(d.currency || 'EGP'); }, 0);
-    var html = '<div class="card"><h2>Monthly expenses<small>every month</small></h2><div class="hero" style="font-size:28px">' + egpStr(total, 0) + '</div>' +
-      '<div class="hero-sub">≈ $' + fmt(usd(total), 0) + ' a month · used in your Forecast and Goals</div></div>';
-    html += '<div class="card" style="padding:2px 12px">';
-    if (!active.length && !debts.length) html += '<div class="list-item muted small">Add your credit card payments, loans, rent and subscriptions.</div>';
-    active.forEach(function (b) { html += billRow(b); });
-    debts.forEach(function (d) {
-      html += '<div class="list-item" data-act="edit-item" data-id="' + d.id + '"><span class="sw" style="background:#ec4647"></span><div class="grow"><div class="ellipsis">' + esc(d.name) +
-        '</div><div class="tiny muted">From your debts · ' + egpStr(itemEgp(d), 0) + ' still owed</div></div><div class="amt">' + curStr(+d.monthly, d.currency || 'EGP') + '</div></div>';
-    });
-    html += '</div><button class="btn block" data-act="add-bill">+ Add a monthly expense</button>';
-    if (ended.length) {
-      html += '<div class="day-h">Finished</div><div class="card" style="padding:2px 12px">';
-      ended.forEach(function (b) { html += billRow(b); });
-      html += '</div>';
+  function instHtml() {
+    var cur = curKey(), now = monthInst(cur), next = monthInst(keyFromNum(monthKeyNum(cur) + 1));
+    var owed = liabilityInst(), free = debtFreeKey();
+    var html = '<div class="card"><h2>Installments<small>still to pay</small></h2><div class="hero">' + egpStr(owed, 0) + '</div>' +
+      '<div class="hero-sub">≈ $' + fmt(usd(owed), 0) + (free ? ' · last payment ' + esc(periodLabelKey(free)) : '') + '</div>' +
+      '<div class="stats3" style="grid-template-columns:1fr 1fr">' +
+      '<div class="stat"><div class="k">This month</div><div class="v">' + egpStr(now.total, 0) + '</div></div>' +
+      '<div class="stat"><div class="k">Next month</div><div class="v">' + egpStr(next.total, 0) + '</div><div class="v2">' + (next.total < now.total ? egpStr(now.total - next.total, 0) + ' less' : next.total > now.total ? egpStr(next.total - now.total, 0) + ' more' : 'same') + '</div></div></div></div>';
+
+    // chart: stacked by who pays, month by month (like columns G to P)
+    var start = monthKeyNum(cur), endN = free ? monthKeyNum(free) : start;
+    var n = Math.max(6, Math.min(24, endN - start + 1));
+    var keys = [], rows = [];
+    for (var i = 0; i < n; i++) { keys.push(keyFromNum(start + i)); rows.push(monthInst(keys[i])); }
+    var accs = instAccounts().filter(function (a) { return rows.some(function (r) { return r.by[a] > 0; }); });
+    if (rows.some(function (r) { return r.by.Total > 0; })) accs.push('Total');
+    var max = Math.max.apply(null, rows.map(function (r) { return r.total; }).concat([1]));
+    if (owed > 0 || now.total > 0) {
+      var sel = UI.iSel != null && UI.iSel < n ? UI.iSel : 0;
+      var cols = rows.map(function (r, i) {
+        var segs = accs.slice().reverse().map(function (a) { var v = r.by[a] || 0; return v > 0 ? '<div class="seg-part" style="flex:' + v.toFixed(2) + ' 1 0;background:' + accColor(a) + '"></div>' : ''; }).join('');
+        return '<div class="c' + (i === sel ? ' sel' : '') + '" data-act="inst-sel" data-i="' + i + '"><div class="stack" style="height:' + (r.total / max * 100).toFixed(2) + '%">' + segs + '</div></div>';
+      }).join('');
+      var s = rows[sel];
+      var parts = accs.filter(function (a) { return s.by[a] > 0; }).map(function (a) { return esc(a) + ' ' + egpStr(s.by[a], 0); });
+      html += '<div class="card"><h2>Month by month<small>by who pays</small></h2><div class="cols stacked">' + cols + '</div>' +
+        '<div class="xlab">' + keys.map(function (k, i) { return '<span>' + (n <= 8 || i % 2 === 0 ? MONTHS[+k.split('-')[1] - 1] : '') + '</span>'; }).join('') + '</div>' +
+        '<div class="legend">' + accs.map(function (a) { return '<span><span class="sw" style="background:' + accColor(a) + '"></span>' + esc(a) + '</span>'; }).join('') + '</div>' +
+        '<div class="chart-cap"><b>' + esc(periodLabelKey(keys[sel])) + ':</b> ' + egpStr(s.total, 0) + (parts.length ? ' · ' + parts.join(', ') : '') + '. Tap a month.</div>';
+      // the table, laid out like your sheet: Month | Monthly Installments | one column per account
+      html += '<div class="hscroll"><table class="mtable wide"><thead><tr><th>Month</th><th class="num">Total</th>' + accs.map(function (a) { return '<th class="num">' + esc(a) + '</th>'; }).join('') + '</tr></thead><tbody>' +
+        rows.map(function (r, i) {
+          return '<tr' + (i === sel ? ' class="sel"' : '') + '><td>' + esc(shortKey(keys[i])) + '</td><td class="num"><b>' + fmt(r.total, 0) + '</b></td>' + accs.map(function (a) { return '<td class="num">' + (r.by[a] ? fmt(r.by[a], 0) : '') + '</td>'; }).join('') + '</tr>';
+        }).join('') + '</tbody></table></div>' +
+        (D.sched ? '<p class="tiny muted" style="margin:6px 0 0">Months up to ' + esc(periodLabelKey(D.sched.rows[D.sched.rows.length - 1].key)) + ' come from the month table in your sheet, plus any lines you added by hand (imported ' + new Date(D.sched.at).getDate() + ' ' + MONTHS[new Date(D.sched.at).getMonth()] + '). <a href="#" data-act="drop-sched">Use my list below instead</a></p>' : '') +
+        '</div>';
     }
+
+    // the lines, grouped by who pays (the "Bank account" column)
+    var running = D.inst.filter(function (it) { return instOwed(it) > 0; }), done = D.inst.filter(function (it) { return !(instOwed(it) > 0); });
+    var groups = {};
+    running.forEach(function (it) { var a = accName(it.account); (groups[a] = groups[a] || []).push(it); });
+    Object.keys(groups).sort(function (a, b) { return instAccounts().indexOf(a) - instAccounts().indexOf(b); }).forEach(function (a) {
+      var list = groups[a].sort(function (x, y) { return monthKeyNum(x.lastMonth) - monthKeyNum(y.lastMonth); });
+      var m = list.reduce(function (s, it) { return s + instPay(it, cur); }, 0), o = list.reduce(function (s, it) { return s + instOwed(it); }, 0);
+      html += '<div class="day-h">' + esc(a) + ' · ' + fmt(m, 0) + ' this month · ' + fmt(o, 0) + ' left</div><div class="card" style="padding:2px 12px">' + list.map(instRow).join('') + '</div>';
+    });
+    if (!D.inst.length) html += '<div class="card empty">No installments yet. Add them one by one, or import the Installments tab of your sheet.</div>';
+    html += '<button class="btn block" data-act="add-inst">+ Add an installment</button>';
+    if (done.length) html += '<div class="day-h">Finished</div><div class="card" style="padding:2px 12px">' + done.map(instRow).join('') + '</div>';
+
+    // other monthly bills with no total (rent, subscriptions)
+    var active = D.bills.filter(function (b) { return billActive(b, cur); }), ended = D.bills.filter(function (b) { return !billActive(b, cur); });
+    html += '<div class="day-h">Other monthly bills · ' + fmt(billsFor(cur), 0) + ' a month</div><div class="card" style="padding:2px 12px">' +
+      (active.length ? active.map(billRow).join('') : '<div class="list-item muted small">Rent, subscriptions, school: things with no total to pay off.</div>') +
+      ended.map(billRow).join('') + '</div><button class="btn ghost block" data-act="add-bill">+ Add a monthly bill</button>';
+    html += importCard();
     html += '<p class="center tiny muted">When the bank SMS for one of these arrives, put it in a "Monthly expenses" or "Not spending" category, so the Forecast does not count it twice.</p>';
     return html;
+  }
+  function instRow(it) {
+    var cur = curKey(), left = instLeft(it, cur), owed = instOwed(it);
+    var meta = fmt(+it.monthly || 0, 0) + ' a month · ' + (owed > 0 ? 'until ' + esc(periodLabelKey(it.lastMonth)) + ' · ' + left + ' left' : 'finished ' + esc(periodLabelKey(it.lastMonth))) +
+      (+it.total ? ' · of ' + fmt(+it.total, 0) : '') + (it.src === 'sheet' ? ' · from sheet' : '');
+    return '<div class="list-item" data-act="edit-inst" data-id="' + it.id + '"><span class="sw" style="background:' + accColor(accName(it.account)) + '"></span><div class="grow"><div class="ellipsis">' + esc(it.name || accName(it.account) + ' installment') +
+      '</div><div class="tiny muted">' + meta + '</div></div><div class="amt debt">' + fmt(owed, 0) + '<small>still owed</small></div></div>';
+  }
+  function openInstForm(it) {
+    var isNew = !it;
+    it = it || { name: '', account: '', total: '', monthly: '', months: '', lastMonth: '' };
+    var accs = instAccounts().filter(function (a) { return a !== 'Not set' && a !== 'Total'; });
+    openSheet('<h3>' + (isNew ? 'Add an installment' : esc(it.name || 'Installment')) + '</h3>' +
+      '<label class="f">What is it?<input id="i-name" value="' + esc(it.name || '') + '" placeholder="e.g. Fridge, Car loan, Trip"></label>' +
+      '<label class="f">Paid from (the Bank account column)<input id="i-acc" value="' + esc(it.account || '') + '" placeholder="e.g. My card, Valu, Loan"></label>' +
+      (accs.length ? '<div class="chips-row">' + accs.map(function (a) { return '<button class="chip small-chip" data-act="pick-iacc" data-a="' + esc(a) + '">' + esc(a) + '</button>'; }).join(' ') + '</div>' : '') +
+      '<div class="row"><label class="f grow">Monthly amount (EGP)<input id="i-monthly" inputmode="decimal" value="' + (it.monthly ? esc(it.monthly) : '') + '" placeholder="0"></label>' +
+      '<label class="f grow">Number of months<input id="i-months" inputmode="decimal" value="' + (it.months ? esc(it.months) : '') + '" placeholder="e.g. 12"></label></div>' +
+      '<div class="row"><label class="f grow">Total amount (optional)<input id="i-total" inputmode="decimal" value="' + (it.total ? esc(it.total) : '') + '" placeholder="monthly × months"></label>' +
+      '<label class="f grow">Last month<input id="i-last" type="month" value="' + esc(it.lastMonth || '') + '"></label></div>' +
+      '<p class="tiny muted" style="margin:0 0 10px">Leave the last month empty if it starts this month: it is worked out from the number of months.</p>' +
+      '<button class="btn block" data-act="save-inst">Save</button>' +
+      (isNew ? '' : '<div class="btns"><button class="btn danger small" data-act="del-inst">Delete</button></div>'),
+      { type: 'inst', id: isNew ? null : it.id });
+  }
+  function saveInst() {
+    var g = function (id) { return document.getElementById(id).value; };
+    var monthly = P.parseNumber(g('i-monthly')), months = Math.round(P.parseNumber(g('i-months'))), total = P.parseNumber(g('i-total')), last = g('i-last');
+    if (!(monthly > 0)) { toast('Please type the monthly amount'); return; }
+    if (!last && !(months > 0)) { toast('Type the number of months or the last month'); return; }
+    if (!last) last = keyFromNum(monthKeyNum(curKey()) + months - 1);
+    var it;
+    if (sheetCtx.id) it = D.inst.filter(function (x) { return x.id === sheetCtx.id; })[0];
+    else { it = { id: uid(), src: 'manual' }; D.inst.push(it); }
+    it.name = g('i-name').trim(); it.account = g('i-acc').trim(); it.monthly = monthly; it.months = months > 0 ? months : 0;
+    it.total = total > 0 ? total : (months > 0 ? monthly * months : 0); it.lastMonth = last;
+    save(); closeSheet(); render(); toast('Saved');
   }
   function billRow(b) {
     var meta = groupName(BILL_TYPES, b.type) + (b.endMonth ? ' · until ' + periodLabelKey(b.endMonth) : ' · no end date') + (b.note ? ' · ' + esc(b.note) : '');
     return '<div class="list-item" data-act="edit-bill" data-id="' + b.id + '"><span class="sw" style="background:#6a4ce2"></span><div class="grow"><div class="ellipsis">' + esc(b.name) +
       '</div><div class="tiny muted">' + meta + '</div></div><div class="amt">' + curStr(+b.amount || 0, b.currency || 'EGP') + (b.currency && b.currency !== 'EGP' ? '<small>' + egpStr(billEgp(b), 0) + '</small>' : '') + '</div></div>';
   }
-  function periodLabelKey(k) { var p = k.split('-'); return MONTHS[+p[1] - 1] + ' ' + p[0]; }
 
   function openBillForm(b) {
     var isNew = !b;
-    b = b || { name: '', amount: '', currency: 'EGP', type: 'card', endMonth: '', note: '' };
-    var curs = ['EGP', 'USD', 'EUR', 'GBP', 'SAR', 'AED'];
-    openSheet('<h3>' + (isNew ? 'Add a monthly expense' : esc(b.name)) + '</h3>' +
-      '<label class="f">Name<input id="b-name" value="' + esc(b.name) + '" placeholder="e.g. CIB credit card, Car loan"></label>' +
+    b = b || { name: '', amount: '', currency: 'EGP', type: 'sub', endMonth: '', note: '' };
+    openSheet('<h3>' + (isNew ? 'Add a monthly bill' : esc(b.name)) + '</h3>' +
+      '<label class="f">Name<input id="b-name" value="' + esc(b.name) + '" placeholder="e.g. Rent, Gym, Netflix"></label>' +
       '<label class="f">Type<select id="b-type">' + BILL_TYPES.map(function (x) { return '<option value="' + x[0] + '"' + (x[0] === b.type ? ' selected' : '') + '>' + x[1] + '</option>'; }).join('') + '</select></label>' +
       '<div class="row"><label class="f grow">Amount each month<input id="b-amount" inputmode="decimal" value="' + (b.amount ? esc(b.amount) : '') + '" placeholder="0"></label>' +
-      '<label class="f" style="width:100px">Currency<select id="b-cur">' + curs.map(function (c) { return '<option' + (c === (b.currency || 'EGP') ? ' selected' : '') + '>' + c + '</option>'; }).join('') + '</select></label></div>' +
+      '<label class="f" style="width:100px">Currency<select id="b-cur">' + MONEY.map(function (c) { return '<option' + (c === (b.currency || 'EGP') ? ' selected' : '') + '>' + c + '</option>'; }).join('') + '</select></label></div>' +
       '<label class="f">Last month you pay it (optional)<input id="b-end" type="month" value="' + esc(b.endMonth || '') + '"></label>' +
-      '<label class="f">Note (optional)<input id="b-note" value="' + esc(b.note || '') + '" placeholder="e.g. 12 of 24 paid"></label>' +
+      '<label class="f">Note (optional)<input id="b-note" value="' + esc(b.note || '') + '"></label>' +
       '<button class="btn block" data-act="save-bill">Save</button>' +
       (isNew ? '' : '<div class="btns"><button class="btn danger small" data-act="del-bill">Delete</button></div>'),
       { type: 'bill', id: isNew ? null : b.id });
@@ -1236,11 +1423,11 @@
     save(); closeSheet(); render(); toast('Saved');
   }
 
-  // ----- Forecast -----
+  // ----- Forecast (like the Forecast part of your sheet) -----
   // Your habits, from your sorted bank SMS: average income and average day-to-day spending
-  // (everything except "Monthly expenses" categories, which the Monthly list covers).
+  // (everything except "Monthly expenses" categories, which the Installments tab covers).
   function habits() {
-    var cur = periodKey(Date.now()), inc = [], sp = [];
+    var cur = curKey(), inc = [], sp = [];
     for (var i = 1; i <= 6; i++) {
       var st = monthStats(shiftKey(cur, -i));
       if (st.income > 0) inc.push(st.income);
@@ -1252,87 +1439,129 @@
     var avg = function (a) { return a.reduce(function (x, y) { return x + y; }, 0) / a.length; };
     var h = {
       incomeAuto: inc.length ? avg(inc) : now.income, incomeMonths: inc.length,
-      spendAvg: sp.length ? avg(sp) : nowVar / days * dim, spendMonths: sp.length,
+      spendAuto: sp.length ? avg(sp) : nowVar / days * dim, spendMonths: sp.length,
       nowSpent: nowVar, nowDaily: nowVar / days, nowIncome: now.income, days: days, dim: dim
     };
     h.income = D.plan.income > 0 ? D.plan.income : h.incomeAuto;
+    h.spendAvg = D.plan.spend > 0 ? D.plan.spend : h.spendAuto;
     h.daily = h.spendAvg / 30.4;
     return h;
   }
+  function incomeFor(key, h) { var v = D.plan.incomeBy[key]; return v != null && v >= 0 ? v : h.income; }
 
+  // Each month: Total assets = last month + income − installments − bills − spending.
+  // Total liability = last month − installments paid. Net = assets − liability.
   function forecast(months) {
     var h = habits(), w = wealthTotals();
-    var cur = periodKey(Date.now());
-    var debts = debtPayers().map(function (d) { return { left: itemEgp(d), pay: (+d.monthly) * rate(d.currency || 'EGP') }; });
-    var net = w.net, rows = [];
-    for (var i = 0; i <= months; i++) {
-      var key = shiftKey(cur, i);
-      var frac = i === 0 ? Math.max(0, (h.dim - h.days) / h.dim) : 1;   // this month: only the days still to come
-      var bills = D.bills.filter(function (b) { return billActive(b, key); }).reduce(function (a, b) { return a + billEgp(b); }, 0);
-      var debtPay = 0;
-      debts.forEach(function (d) { var p = Math.min(d.pay, d.left); debtPay += p; });
-      var income = h.income, spend = h.spendAvg;
-      var cash = income - bills - debtPay - spend;        // money left over that month
-      // Paying a debt lowers what you owe by the same amount, so it does not lower net worth.
-      net += (cash + debtPay) * frac;
-      debts.forEach(function (d) { d.left -= Math.min(d.pay, d.left) * frac; });
-      rows.push({ key: key, income: income, bills: bills + debtPay, spend: spend, left: cash, net: net, partial: i === 0 });
+    var start = monthKeyNum(curKey()), free = debtFreeKey();
+    if (!months) months = Math.max(12, Math.min(24, (free ? monthKeyNum(free) - start + 2 : 0)));
+    var assets = w.assets, liab = w.debts, rows = [], turn = null;
+    for (var i = 0; i < months; i++) {
+      var key = keyFromNum(start + i);
+      var inst = monthInst(key).total, bills = billsFor(key), spend = h.spendAvg, income = incomeFor(key, h);
+      var out = inst + bills + spend;
+      assets += income - out;
+      liab = Math.max(0, liab - inst);
+      var net = assets - liab;
+      if (turn == null && w.net < 0 && net >= 0) turn = key;
+      rows.push({ key: key, inst: inst, bills: bills, spend: spend, out: out, income: income, own: D.plan.incomeBy[key] != null, left: income - out, assets: assets, liab: liab, net: net });
     }
-    return { h: h, w: w, rows: rows };
+    return { h: h, w: w, rows: rows, turn: turn };
+  }
+
+  function lineChart(series, n, sel, opt) {
+    var all = [0]; series.forEach(function (s) { all = all.concat(s.vals); });
+    var lo = Math.min.apply(null, all), hi = Math.max.apply(null, all.concat([1]));
+    var W = 340, H = opt && opt.h || 160, padL = 6, padR = 6, padT = 10, padB = 6;
+    var x = function (i) { return padL + i * (W - padL - padR) / Math.max(1, n - 1); };
+    var y = function (v) { return padT + (hi - v) / (hi - lo || 1) * (H - padT - padB); };
+    var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="fchart" style="height:' + H + 'px" preserveAspectRatio="none">' +
+      '<line x1="0" x2="' + W + '" y1="' + y(0).toFixed(1) + '" y2="' + y(0).toFixed(1) + '" stroke="#9c9c9c" stroke-dasharray="4 3"/>' +
+      '<line x1="' + x(sel).toFixed(1) + '" x2="' + x(sel).toFixed(1) + '" y1="0" y2="' + H + '" stroke="#d0d0d0"/>';
+    series.forEach(function (s) {
+      var d = s.vals.map(function (v, i) { return (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(v).toFixed(1); }).join(' ');
+      svg += '<path d="' + d + '" fill="none" stroke="' + s.color + '" stroke-width="' + (s.bold ? 3 : 2) + '" stroke-linejoin="round"' + (s.dash ? ' stroke-dasharray="5 4"' : '') + '/>' +
+        '<circle cx="' + x(sel).toFixed(1) + '" cy="' + y(s.vals[sel]).toFixed(1) + '" r="4.5" fill="' + s.color + '" stroke="#fff" stroke-width="2"/>';
+    });
+    svg += '</svg>';
+    var hits = '<div class="fhits">' + series[0].vals.map(function (v, i) { return '<div data-act="f-sel" data-i="' + i + '"></div>'; }).join('') + '</div>';
+    return '<div class="fwrap">' + svg + hits + '</div>';
   }
 
   function forecastHtml() {
-    var f = forecast(12), h = f.h, w = f.w, r0 = f.rows[0], next = f.rows[1];
-    var html = '';
-    html += '<div class="card"><h2>Net worth now<small>assets − debts</small></h2><div class="hero">' + (w.net < 0 ? '−' : '') + egpStr(Math.abs(w.net), 0) + '</div>' +
-      '<div class="hero-sub">≈ $' + fmt(usd(w.net), 0) + ' · expected by end of ' + esc(periodLabelKey(r0.key)) + ': ' + egpStr(r0.net, 0) + '</div>' +
-      '<div class="stats3" style="grid-template-columns:1fr 1fr">' +
-      '<div class="stat"><div class="k">Monthly income</div><div class="v">' + egpStr(h.income, 0) + '</div><div class="v2">' + (D.plan.income > 0 ? 'typed by you' : h.incomeMonths ? 'average of ' + h.incomeMonths + ' month' + (h.incomeMonths > 1 ? 's' : '') : 'this month so far') + ' · <a href="#" data-act="edit-income">change</a></div></div>' +
-      '<div class="stat"><div class="k">Monthly expenses</div><div class="v">' + egpStr(next.bills, 0) + '</div><div class="v2">from the Monthly list</div></div>' +
-      '<div class="stat"><div class="k">Day-to-day spending</div><div class="v">' + egpStr(h.spendAvg, 0) + '</div><div class="v2">≈ ' + egpStr(h.daily, 0) + ' a day' + (h.spendMonths ? ', ' + h.spendMonths + '-month average' : '') + '</div></div>' +
-      '<div class="stat"><div class="k">Left each month</div><div class="v">' + (next.left < 0 ? '−' : '') + egpStr(Math.abs(next.left), 0) + '</div><div class="v2">≈ $' + fmt(usd(next.left), 0) + '</div></div>' +
-      '</div>' +
-      '<p class="tiny muted" style="margin:10px 0 0">This month so far: ' + egpStr(h.nowSpent, 0) + ' spent, ' + egpStr(h.nowDaily, 0) + ' a day' +
-      (h.nowDaily > h.daily * 1.1 ? ' <span class="tag bad">above your usual ' + egpStr(h.daily, 0) + '</span>' : h.nowDaily < h.daily * 0.9 ? ' <span class="tag good">below your usual</span>' : '') + '.</p></div>';
+    var f = forecast(), h = f.h, w = f.w, rows = f.rows, n = rows.length;
+    var sel = UI.fSel != null && UI.fSel < n ? UI.fSel : n - 1, s = rows[sel], r1 = rows[1] || rows[0];
+    var xl = '<div class="xlab">' + rows.map(function (r, i) { return '<span>' + (n <= 12 || i % 2 === 0 ? MONTHS[+r.key.split('-')[1] - 1] : '') + '</span>'; }).join('') + '</div>';
+    var html = '<div class="card"><h2>Net now<small>assets − liabilities</small></h2><div class="hero">' + signed(w.net) + '</div>' +
+      '<div class="hero-sub">Assets ' + egpStr(w.assets, 0) + ' · liabilities ' + egpStr(w.debts, 0) + '</div>' +
+      '<div class="ind" style="border-top:1px solid var(--line);margin-top:10px"><div class="dot ' + (w.net >= 0 ? 'good' : f.turn ? 'warn' : 'bad') + '">' + (w.net >= 0 ? '✓' : f.turn ? '!' : '✕') + '</div><div class="grow"><div class="t">' +
+      (w.net >= 0 ? 'Assets are above liabilities' : f.turn ? 'Net turns positive in ' + esc(periodLabelKey(f.turn)) : 'Net stays negative for the next ' + n + ' months') + '</div>' +
+      '<div class="d">End of ' + esc(periodLabelKey(rows[n - 1].key)) + ': net ' + signed(rows[n - 1].net) + ' (≈ $' + fmt(usd(rows[n - 1].net), 0) + ').</div></div></div></div>';
 
-    // chart: net worth over the next 12 months
-    var pts = f.rows, vals = pts.map(function (r) { return r.net; }).concat([w.net]);
-    var lo = Math.min.apply(null, vals.concat([0])), hi = Math.max.apply(null, vals.concat([1]));
-    var W = 340, H = 150, padL = 6, padR = 6, padT = 14, padB = 6;
-    var x = function (i) { return padL + i * (W - padL - padR) / (pts.length - 1); };
-    var y = function (v) { return padT + (hi - v) / (hi - lo || 1) * (H - padT - padB); };
-    var line = pts.map(function (r, i) { return (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(r.net).toFixed(1); }).join(' ');
-    var area = line + ' L' + x(pts.length - 1).toFixed(1) + ' ' + y(Math.max(lo, 0)).toFixed(1) + ' L' + x(0).toFixed(1) + ' ' + y(Math.max(lo, 0)).toFixed(1) + ' Z';
-    var sel = UI.fSel != null ? UI.fSel : pts.length - 1;
-    var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="fchart" preserveAspectRatio="none">' +
-      (lo < 0 ? '<line x1="0" x2="' + W + '" y1="' + y(0).toFixed(1) + '" y2="' + y(0).toFixed(1) + '" stroke="#9c9c9c" stroke-dasharray="4 3"/>' : '') +
-      '<path d="' + area + '" fill="#cce3fd" opacity=".6"/><path d="' + line + '" fill="none" stroke="#1b64be" stroke-width="2.5" stroke-linejoin="round"/>' +
-      pts.map(function (r, i) { return '<circle cx="' + x(i).toFixed(1) + '" cy="' + y(r.net).toFixed(1) + '" r="' + (i === sel ? 5 : 3) + '" fill="' + (i === sel ? '#0e3d7e' : '#1b64be') + '" stroke="#fff" stroke-width="2"/>'; }).join('') +
-      '</svg>';
-    var hits = '<div class="fhits">' + pts.map(function (r, i) { return '<div data-act="f-sel" data-i="' + i + '"></div>'; }).join('') + '</div>';
-    var s = pts[sel];
-    html += '<div class="card"><h2>Net worth forecast<small>next 12 months</small></h2><div class="fwrap">' + svg + hits + '</div>' +
-      '<div class="xlab">' + pts.map(function (r, i) { return '<span>' + (i % 2 === 0 ? MONTHS[+r.key.split('-')[1] - 1] : '') + '</span>'; }).join('') + '</div>' +
-      '<div class="chart-cap"><b>End of ' + esc(periodLabelKey(s.key)) + ':</b> ' + egpStr(s.net, 0) + ' (≈ $' + fmt(usd(s.net), 0) + '). Tap a point.</div>';
-    // table
-    html += '<table class="mtable"><thead><tr><th>Month</th><th class="num">In</th><th class="num">Bills</th><th class="num">Spending</th><th class="num">Net worth</th></tr></thead><tbody>' +
-      pts.slice(0, 7).map(function (r) {
-        return '<tr><td>' + MONTHS[+r.key.split('-')[1] - 1] + (r.partial ? '*' : '') + '</td><td class="num">' + fmtShort(r.income) + '</td><td class="num">' + fmtShort(r.bills) + '</td><td class="num">' + fmtShort(r.spend) + '</td><td class="num"><b>' + fmtShort(r.net) + '</b></td></tr>';
-      }).join('') + '</tbody></table>' +
-      '<p class="tiny muted" style="margin:6px 0 0">* This month counts only the days still to come. The forecast assumes your income and day-to-day spending stay at their averages, monthly expenses stop on their end month, and debt payments lower what you owe. Asset prices are kept as they are today.</p></div>';
+    // graph 1: total assets, total liability and net, like the last three columns of your sheet
+    html += '<div class="card"><h2>Assets, liabilities and net<small>' + n + ' months</small></h2>' +
+      lineChart([{ vals: rows.map(function (r) { return r.assets; }), color: '#257de0' }, { vals: rows.map(function (r) { return r.liab; }), color: '#ec4647' }, { vals: rows.map(function (r) { return r.net; }), color: '#008a17', bold: true }], n, sel) + xl +
+      '<div class="legend"><span><span class="sw" style="background:#257de0"></span>Total assets</span><span><span class="sw" style="background:#ec4647"></span>Total liability</span><span><span class="sw" style="background:#008a17"></span>Net</span></div>' +
+      '<div class="chart-cap"><b>End of ' + esc(periodLabelKey(s.key)) + ':</b> assets ' + egpStr(s.assets, 0) + ', liability ' + egpStr(s.liab, 0) + ', net ' + signed(s.net) + '. Tap a month.</div></div>';
+
+    // graph 2: money in vs money out each month
+    var max = Math.max.apply(null, rows.map(function (r) { return Math.max(r.income, r.out); }).concat([1]));
+    var cols = rows.map(function (r, i) {
+      var segs = [['#ec4647', r.inst], ['#6a4ce2', r.bills], ['#f2a600', r.spend]].map(function (p) { return p[1] > 0 ? '<div class="seg-part" style="flex:' + p[1].toFixed(2) + ' 1 0;background:' + p[0] + '"></div>' : ''; }).join('');
+      return '<div class="c pair' + (i === sel ? ' sel' : '') + '" data-act="f-sel" data-i="' + i + '"><div class="stack in" style="height:' + (r.income / max * 100).toFixed(2) + '%"><div class="seg-part" style="flex:1 1 0;background:#00b894"></div></div>' +
+        '<div class="stack" style="height:' + (r.out / max * 100).toFixed(2) + '%">' + segs + '</div></div>';
+    }).join('');
+    html += '<div class="card"><h2>Money in vs money out<small>each month</small></h2><div class="cols stacked pairs">' + cols + '</div>' + xl +
+      '<div class="legend"><span><span class="sw" style="background:#00b894"></span>Income</span><span><span class="sw" style="background:#ec4647"></span>Installments</span>' + (rows.some(function (r) { return r.bills > 0; }) ? '<span><span class="sw" style="background:#6a4ce2"></span>Bills</span>' : '') + '<span><span class="sw" style="background:#f2a600"></span>Spending</span></div>' +
+      '<div class="chart-cap"><b>' + esc(periodLabelKey(s.key)) + ':</b> in ' + egpStr(s.income, 0) + ', out ' + egpStr(s.out, 0) + ', ' + (s.left >= 0 ? 'left ' + egpStr(s.left, 0) : 'short by ' + egpStr(-s.left, 0)) + '.</div></div>';
+
+    // the table, same columns as your sheet
+    html += '<div class="card"><h2>Month by month<small>tap a month to change its income</small></h2><div class="hscroll"><table class="mtable wide"><thead><tr><th>Month</th><th class="num">Install&shy;ments</th><th class="num">Spending</th><th class="num">Total out</th><th class="num">Income</th><th class="num">Total assets</th><th class="num">Total liability</th><th class="num">Net</th></tr></thead><tbody>' +
+      '<tr class="muted"><td>Now</td><td></td><td></td><td></td><td></td><td class="num">' + fmt(w.assets, 0) + '</td><td class="num">' + fmt(w.debts, 0) + '</td><td class="num">' + fmt(w.net, 0) + '</td></tr>' +
+      rows.map(function (r, i) {
+        return '<tr data-act="edit-month-income" data-k="' + r.key + '"' + (i === sel ? ' class="sel"' : '') + '><td>' + esc(shortKey(r.key)) + '</td><td class="num">' + fmt(r.inst + r.bills, 0) + '</td><td class="num">' + fmt(r.spend, 0) + '</td><td class="num">' + fmt(r.out, 0) + '</td>' +
+          '<td class="num">' + fmt(r.income, 0) + (r.own ? '*' : '') + '</td><td class="num">' + fmt(r.assets, 0) + '</td><td class="num">' + fmt(r.liab, 0) + '</td><td class="num ' + (r.net < 0 ? 'neg' : 'pos') + '"><b>' + fmt(r.net, 0) + '</b></td></tr>';
+      }).join('') + '</tbody></table></div>' +
+      '<p class="tiny muted" style="margin:6px 0 0">Swipe the table sideways. * = income you typed for that month. Installments include your other monthly bills.</p></div>';
+
+    // commitments, like the box next to the forecast in your sheet
+    var by = {};
+    D.inst.forEach(function (it) { var o = instOwed(it); if (o > 0) { var a = accName(it.account); by[a] = (by[a] || 0) + o; } });
+    if (!D.inst.length && w.inst > 0) by['Installments'] = w.inst;
+    D.wealth.items.forEach(function (it) { if (it.type === 'debt' && itemEgp(it) > 0) by[it.name] = (by[it.name] || 0) + itemEgp(it); });
+    var ks = Object.keys(by).sort(function (a, b) { return by[b] - by[a]; });
+    html += '<div class="card"><h2>Commitments<small>what you owe now</small></h2><table class="mtable"><tbody>' +
+      ks.map(function (k) { return '<tr><td>' + esc(k) + '</td><td class="num">' + fmt(by[k], 0) + '</td></tr>'; }).join('') +
+      '<tr class="total"><td>Total liability</td><td class="num">' + fmt(w.debts, 0) + '</td></tr><tr><td>Total assets</td><td class="num">' + fmt(w.assets, 0) + '</td></tr>' +
+      '<tr class="total"><td>Net' + (w.net < 0 ? ' (negative)' : '') + '</td><td class="num">' + signed(w.net) + '</td></tr></tbody></table></div>';
+
+    // what the forecast uses
+    html += '<div class="card"><h2>What the forecast uses<small><a href="#" data-act="edit-income">change</a></small></h2><div class="stats3" style="grid-template-columns:1fr 1fr">' +
+      '<div class="stat"><div class="k">Monthly income</div><div class="v">' + egpStr(h.income, 0) + '</div><div class="v2">' + (D.plan.income > 0 ? 'typed by you' : h.incomeMonths ? 'average of ' + h.incomeMonths + ' month' + (h.incomeMonths > 1 ? 's' : '') + ' of SMS' : 'this month so far') + '</div></div>' +
+      '<div class="stat"><div class="k">Monthly spending</div><div class="v">' + egpStr(h.spendAvg, 0) + '</div><div class="v2">' + (D.plan.spend > 0 ? 'typed by you' : h.spendMonths ? h.spendMonths + '-month average of SMS' : 'this month so far') + '</div></div></div>' +
+      '<p class="tiny muted" style="margin:10px 0 0">This month so far: ' + egpStr(h.nowSpent, 0) + ' spent, ' + egpStr(h.nowDaily, 0) + ' a day' +
+      (h.nowDaily > h.daily * 1.1 ? ' <span class="tag bad">above your usual ' + egpStr(h.daily, 0) + '</span>' : h.nowDaily < h.daily * 0.9 ? ' <span class="tag good">below your usual</span>' : '') +
+      '. Asset prices are kept as they are today.</p></div>';
     return html;
   }
 
   function openIncomeForm() {
     var h = habits();
-    openSheet('<h3>Monthly income for the forecast</h3><p class="small muted" style="margin-top:0">Leave it empty to use the average of your sorted income: ' + egpStr(h.incomeAuto, 0) + '.</p>' +
-      '<label class="f">Monthly income in EGP<input id="p-income" inputmode="decimal" value="' + (D.plan.income > 0 ? D.plan.income : '') + '" placeholder="Automatic"></label>' +
+    openSheet('<h3>Forecast numbers</h3><p class="small muted" style="margin-top:0">Leave a box empty to use the average from your bank SMS.</p>' +
+      '<label class="f">Monthly income in EGP<input id="p-income" inputmode="decimal" value="' + (D.plan.income > 0 ? D.plan.income : '') + '" placeholder="Automatic: ' + fmt(h.incomeAuto, 0) + '"></label>' +
+      '<label class="f">Monthly spending in EGP (not installments)<input id="p-spend" inputmode="decimal" value="' + (D.plan.spend > 0 ? D.plan.spend : '') + '" placeholder="Automatic: ' + fmt(h.spendAuto, 0) + '"></label>' +
       '<button class="btn block" data-act="save-income">Save</button>', { type: 'income' });
+  }
+  function openMonthIncome(key) {
+    var h = habits(), v = D.plan.incomeBy[key];
+    openSheet('<h3>Income in ' + esc(periodLabelKey(key)) + '</h3><p class="small muted" style="margin-top:0">For a month with a bonus or less work. Leave empty to use your usual ' + egpStr(h.income, 0) + '.</p>' +
+      '<label class="f">Income in EGP<input id="p-mincome" inputmode="decimal" value="' + (v != null ? v : '') + '" placeholder="' + fmt(h.income, 0) + '"></label>' +
+      '<button class="btn block" data-act="save-month-income">Save</button>', { type: 'mincome', key: key });
   }
 
   // ----- Goals: big purchases -----
   function goalPlan() {
-    var f = forecast(1), w = f.w;
+    var f = forecast(2), w = f.w;
     var monthly = Math.max(0, f.rows[1].left);
     var pool = Math.max(0, w.assets) * (D.plan.goalSavingsPct / 100);
     var totalPct = D.goals.reduce(function (a, g) { return a + (+g.pct || 0); }, 0);
@@ -1343,11 +1572,10 @@
       var per = monthly * share;
       var left = price - now;
       var months = left <= 0 ? 0 : per > 0 ? Math.ceil(left / per) : null;
-      return { g: g, price: price, now: now, per: per, months: months, eta: months == null ? null : shiftKey(periodKey(Date.now()), months) };
+      return { g: g, price: price, now: now, per: per, months: months, eta: months == null ? null : shiftKey(curKey(), months) };
     });
     return { list: list, monthly: monthly, pool: pool, totalPct: totalPct, w: w };
   }
-
   function goalsHtml() {
     var gp = goalPlan();
     var html = '<div class="card"><h2>Big purchases<small>saved from savings + future income</small></h2>' +
@@ -1405,16 +1633,23 @@
   }
 
   // ----- Import from a CSV saved from Google Sheets -----
+  // Understands the layout of your sheet:
+  //  Installments tab, A to F: Total Amount | Last Installment Month | Monthly Installment Amount | Installment Months | Bank account | (what it is)
+  //  Installments tab, G to P: Month | Monthly Installments | one column per account (who pays)
+  //  Assets tab: Amount | Currency | Rate | EGP Amount | USD Amount, plus a "Goal $" line
+  //  Forecast tab: Month | ... | Monthly Income | ...  (income per month)
+  // Anything else falls back to "name + number" rows.
   function parseCsv(text) {
     var rows = [], row = [], cell = '', q = false;
     text = String(text || '').replace(/^﻿/, '');
+    var sep = (text.split('\n')[0].match(/\t/g) || []).length > (text.split('\n')[0].match(/,/g) || []).length ? '\t' : ',';
     for (var i = 0; i < text.length; i++) {
       var ch = text[i];
       if (q) {
         if (ch === '"') { if (text[i + 1] === '"') { cell += '"'; i++; } else q = false; }
         else cell += ch;
       } else if (ch === '"') q = true;
-      else if (ch === ',' || ch === ';' || ch === '\t') { row.push(cell); cell = ''; }
+      else if (ch === sep) { row.push(cell); cell = ''; }
       else if (ch === '\n' || ch === '\r') { if (ch === '\r' && text[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = ''; }
       else cell += ch;
     }
@@ -1422,22 +1657,161 @@
     return rows;
   }
   function cellNumber(c) {
-    var t = P.normDigits(c || '').replace(/(EGP|USD|GBP|EUR|LE|L\.E\.|جم|جنيه|\$|£|€)/gi, '').trim();
+    var t = P.normDigits(String(c == null ? '' : c)).replace(/(EGP|USD|GBP|EUR|LE|L\.E\.|جم|جنيه|\$|£|€|%)/gi, '').trim();
+    var neg = /^\(.*\)$/.test(t) || /^[-−]/.test(t);
+    t = t.replace(/[()\-−\s]/g, '');
     if (!/\d/.test(t) || /[A-Za-z؀-ۿ]/.test(t)) return NaN;
-    return P.parseNumber(t);
+    var v = P.parseNumber(t);
+    return neg ? -v : v;
+  }
+  var MONTH_RX = /^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?[\s\-\/,]*('?\d{2,4})?$/i;
+  // "December 2026", "Dec-26", "December", "2026-12", "12/2026", "1/12/2026" → "2026-12"
+  function monthCell(c, guessYear) {
+    var t = P.normDigits(String(c || '')).trim();
+    if (!t) return null;
+    var m = t.match(MONTH_RX), y, mo;
+    if (m) {
+      mo = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'].indexOf(m[1].toLowerCase()) + 1;
+      if (m[2]) { y = +m[2].replace("'", ''); if (y < 100) y += 2000; } else y = guessYear ? guessYear(mo) : new Date().getFullYear();
+    } else if ((m = t.match(/^(\d{4})[\-\/](\d{1,2})([\-\/]\d{1,2})?$/))) { y = +m[1]; mo = +m[2]; }
+    else if ((m = t.match(/^(\d{1,2})[\-\/](\d{4})$/))) { mo = +m[1]; y = +m[2]; }
+    else if ((m = t.match(/^(\d{1,2})[\-\/](\d{1,2})[\-\/](\d{2,4})$/))) { var a = +m[1], b = +m[2]; y = +m[3]; if (y < 100) y += 2000; mo = a > 12 ? b : a; }
+    else return null;
+    if (!(mo >= 1 && mo <= 12) || !(y > 2000 && y < 2100)) return null;
+    return y + '-' + (mo < 10 ? '0' : '') + mo;
+  }
+  function yearGuesser() {   // month names without a year: go forward from this month, one year step at a time
+    var cur = monthKeyNum(curKey()), last = null;
+    return function (mo) {
+      var y = last ? Math.floor(last / 12) : Math.floor(cur / 12);
+      var n = y * 12 + mo - 1;
+      if (last != null && n < last) n += 12;
+      if (last == null && n < cur - 6) n += 12;
+      last = n; return Math.floor(n / 12);
+    };
   }
   function guessItem(label, rowText) {
     var l = (label + ' ' + rowText).toLowerCase();
     var debt = /loan|debt|owe|credit|installment|instal|قرض|قسط|دين|مديونية/.test(l);
-    var group = debt ? (/credit|card|بطاقة/.test(l) ? 'card' : 'installments')
+    var group = debt ? (/credit|card|بطاقة/.test(l) ? 'card' : 'otherdebt')
       : /gold|ذهب/.test(l) ? 'gold' : /btc|bitcoin|crypto|eth|usdt/.test(l) ? 'crypto'
-      : /ibkr|thndr|stock|share|etf|سهم|أسهم|اسهم/.test(l) ? 'stocks' : /usd|dollar|\$|دولار/.test(l) ? 'usd'
-      : /egp|cash|saving|certificate|deposit|شهادة|وديعة/.test(l) ? 'egp' : 'other';
+      : /usd|dollar|\$|دولار/.test(l) ? 'usd'
+      : /saving|certificate|deposit|cash|egp|pound|gbp|euro|شهادة|وديعة/.test(l) ? 'egp'
+      : /ibkr|thndr|stock|share|etf|fund|سهم|أسهم|اسهم/.test(l) ? 'stocks' : 'other';
     return { type: debt ? 'debt' : 'asset', group: group };
   }
+  function low(c) { return String(c || '').trim().toLowerCase().replace(/\s+/g, ' '); }
+  function findCol(r, rx, from) { for (var i = from || 0; i < r.length; i++) if (rx.test(low(r[i]))) return i; return -1; }
+
+  function readSheet(rows) {
+    var out = { inst: null, sched: null, assets: null, income: null, goalUsd: null, rates: {} };
+    rows.forEach(function (r, ri) {
+      // Installments, A to F
+      var iTot = findCol(r, /^total amount$/), iMon = findCol(r, /^monthly installment amount$/);
+      if (iTot >= 0 && iMon >= 0 && !out.inst) {
+        var c = { tot: iTot, mon: iMon, last: findCol(r, /^last installment month$/), n: findCol(r, /^installment months$/), acc: findCol(r, /^(bank account|account|paid (by|from|with))$/) };
+        c.desc = c.acc >= 0 ? c.acc + 1 : -1;
+        var sc = findCol(r, /^month$/);
+        if (sc >= 0 && c.desc === sc) c.desc = -1;
+        out.inst = { cols: c, start: ri + 1, items: [] };
+      }
+      // Installments, G to P (or the Forecast tab)
+      var iM = findCol(r, /^month$/);
+      if (iM >= 0 && !out.sched && /^monthly installments?$/.test(low(r[iM + 1])) && findCol(r, /monthly income/) < 0) {
+        var accs = [];
+        for (var j = iM + 2; j < r.length && low(r[j]); j++) accs.push({ i: j, name: String(r[j]).trim() });
+        out.sched = { m: iM, t: iM + 1, accs: accs, start: ri + 1, rows: [] };
+      }
+      var iInc = findCol(r, /^monthly income( egp)?$/);
+      if (iM >= 0 && iInc >= 0 && !out.income) out.income = { m: iM, inc: iInc, start: ri + 1, rows: [] };
+      // Assets
+      var iA = findCol(r, /^amount$/), iC = findCol(r, /^currency$/), iR = findCol(r, /^rate( \$)?$/);
+      if (iA >= 0 && iC >= 0 && !out.assets) out.assets = { a: iA, c: iC, r: iR, egp: findCol(r, /^egp amount$/), start: ri + 1, items: [] };
+      // Goal $
+      var g = findCol(r, /^goal ?\$$|^goal \(\$\)$|^goal usd$/);
+      if (g >= 0) for (var k = g + 1; k < r.length; k++) { var gv = cellNumber(r[k]); if (gv > 0) { out.goalUsd = gv; break; } }
+    });
+    if (out.inst) {
+      var c = out.inst.cols;
+      rows.slice(out.inst.start).forEach(function (r) {
+        var tot = cellNumber(r[c.tot]), mon = cellNumber(r[c.mon]);
+        if (!(mon > 0)) return;
+        var last = c.last >= 0 ? monthCell(r[c.last]) : null, n = c.n >= 0 ? Math.round(cellNumber(r[c.n])) : NaN;
+        if (!last && n > 0) last = keyFromNum(monthKeyNum(curKey()) + n - 1);
+        if (!last) return;
+        var acc = c.acc >= 0 ? String(r[c.acc] || '').trim() : '', desc = c.desc >= 0 ? String(r[c.desc] || '').trim() : '';
+        if (desc && !isNaN(cellNumber(desc))) desc = '';
+        out.inst.items.push({ name: desc, account: acc, total: tot > 0 ? tot : 0, monthly: mon, months: n > 0 ? n : 0, lastMonth: last });
+      });
+      if (!out.inst.items.length) out.inst = null;
+    }
+    if (out.sched) {
+      var s = out.sched, gy = yearGuesser();
+      rows.slice(s.start).forEach(function (r) {
+        var key = monthCell(r[s.m], gy);
+        if (!key) return;
+        var by = {}, sum = 0;
+        s.accs.forEach(function (a) { var v = cellNumber(r[a.i]); if (v > 0) { by[a.name] = v; sum += v; } });
+        var t = cellNumber(r[s.t]);
+        s.rows.push({ key: key, total: t > 0 ? t : sum, by: by });
+      });
+      if (!s.rows.length) out.sched = null;
+    }
+    if (out.income) {
+      var gy2 = yearGuesser();
+      rows.slice(out.income.start).forEach(function (r) {
+        var key = monthCell(r[out.income.m], gy2), v = cellNumber(r[out.income.inc]);
+        if (key && v >= 0) out.income.rows.push({ key: key, v: v });
+      });
+      if (!out.income.rows.length) out.income = null;
+    }
+    if (out.assets) {
+      var A = out.assets;
+      rows.slice(A.start).forEach(function (r) {
+        var amt = cellNumber(r[A.a]), label = String(r[A.c] || '').trim();
+        if (isNaN(amt) || !label || /^(total|sum|net ?worth)/i.test(label)) return;
+        var rt = A.r >= 0 ? cellNumber(r[A.r]) : NaN, egp = A.egp >= 0 ? cellNumber(r[A.egp]) : NaN;
+        var l = label.toLowerCase(), it = { name: label, amount: Math.abs(amt), easy: false };
+        var g = guessItem(label, '');
+        it.group = g.group;
+        if (/gram|جرام/.test(l)) { it.currency = 'g'; it.unitRate = rt > 0 ? rt : (egp > 0 ? egp / it.amount : 0); it.group = 'gold'; }
+        else if (/gold|ذهب/.test(l)) { it.currency = 'gp'; it.unitRate = rt > 0 ? rt : (egp > 0 ? egp / it.amount : 0); it.group = 'gold'; }
+        else if (/dollar|usd/.test(l)) { it.currency = 'USD'; if (!/btc|bitcoin|crypto/.test(l) && rt > 1) out.rates.USD = rt; it.easy = true; }
+        else if (/british|sterling|gbp|£/.test(l) || l === 'pound' || l === 'pounds') { it.currency = 'GBP'; if (rt > 1) out.rates.GBP = rt; it.easy = true; it.group = 'other'; }
+        else if (/euro|eur/.test(l)) { it.currency = 'EUR'; if (rt > 1) out.rates.EUR = rt; it.easy = true; it.group = 'other'; }
+        else if (!(rt > 0) || Math.abs(rt - 1) < 1e-9) { it.currency = 'EGP'; it.easy = /cash/.test(l); }
+        else if (Math.abs(rt / rate('USD') - 1) < 0.35 || (out.rates.USD && Math.abs(rt / out.rates.USD - 1) < 0.05)) { it.currency = 'USD'; it.easy = /ibkr|stock|cash/.test(l); }
+        else { it.currency = 'unit'; it.unitRate = rt; }
+        if (it.group === 'stocks') it.easy = true;
+        it.egp = egp;
+        out.assets.items.push(it);
+      });
+      if (!out.assets.items.length) out.assets = null;
+    }
+    return out;
+  }
+
   window.onSheetFile = function (text) {
     if (text == null) return;
-    var rows = parseCsv(text), found = [];
+    var rows = parseCsv(text);
+    var s = readSheet(rows);
+    if (s.inst || s.sched || s.assets || s.income) {
+      UI.imp = {
+        inst: s.inst ? s.inst.items : null, instOn: !!s.inst,
+        sched: s.sched ? { accounts: s.sched.accs.map(function (a) { return a.name; }), rows: s.sched.rows } : null, schedOn: !!s.sched,
+        assets: s.assets ? s.assets.items.map(function (it) {
+          var m = D.wealth.items.filter(function (x) { return x.type === 'asset' && x.name.trim().toLowerCase() === it.name.toLowerCase(); })[0];
+          if (m) { it.match = m.id; it.group = m.group; it.easy = m.easy != null ? m.easy : it.easy; }
+          it.on = true; return it;
+        }) : null,
+        rates: s.rates, ratesOn: true, goalUsd: s.goalUsd, goalOn: !!s.goalUsd,
+        income: s.income ? s.income.rows : null, incomeOn: !!s.income
+      };
+      openImportSheet();
+      return;
+    }
+    // fallback: any "name, number" rows
+    var found = [];
     rows.forEach(function (r) {
       var labelIdx = -1;
       for (var i = 0; i < r.length; i++) { var c = (r[i] || '').trim(); if (c && isNaN(cellNumber(c))) { labelIdx = i; break; } }
@@ -1453,30 +1827,86 @@
       var g = guessItem(label, rowText);
       found.push({ label: label, amount: Math.abs(val), currency: match && !/usd|\$|gbp|£|eur|€|egp|جم/i.test(rowText) ? (match.currency || 'EGP') : currency, match: match ? match.id : null, type: match ? match.type : g.type, group: match ? match.group : g.group, on: !coins, coins: coins });
     });
-    if (!found.length) { toast('No name + number rows found in that file'); return; }
-    UI.importRows = found;
+    if (!found.length) { toast('Nothing found in that file. Save the Installments or Assets tab as CSV.'); return; }
+    UI.imp = { generic: found };
     openImportSheet();
   };
+  function impRow(on, act, i, title, meta, amt) {
+    return '<div class="list-item"><button class="cb-btn" data-act="' + act + '"' + (i != null ? ' data-i="' + i + '"' : '') + '>' + checkBox(on) + '</button><div class="grow"><div class="ellipsis">' + title + '</div><div class="tiny muted">' + meta + '</div></div>' + (amt ? '<div class="amt">' + amt + '</div>' : '') + '</div>';
+  }
   function openImportSheet() {
-    var rows = UI.importRows;
-    openSheet('<h3>Import from your sheet</h3><p class="small muted" style="margin-top:0">' + rows.length + ' rows found. Rows with the same name as one of your assets or debts update it; the rest are added as new. Untick anything you do not want.</p>' +
-      '<div class="card" style="padding:2px 4px;box-shadow:none;border:1px solid var(--line)">' + rows.map(function (r, i) {
-        var what = r.match ? 'Updates "' + esc(r.label) + '"' : 'New ' + (r.type === 'debt' ? 'debt · ' + groupName(DEBT_GROUPS, r.group) : 'asset · ' + groupName(ASSET_GROUPS, r.group));
-        if (r.coins) what += ' · <b>looks like coins or grams, not money</b>. Put its value in EGP or USD in the sheet';
-        return '<div class="list-item"><button class="cb-btn" data-act="imp-toggle" data-i="' + i + '">' + checkBox(r.on) + '</button><div class="grow"><div class="ellipsis">' + esc(r.label) + '</div><div class="tiny muted">' + what + '</div></div>' +
-          '<div class="amt">' + curStr(r.amount, r.currency) + '</div></div>';
-      }).join('') + '</div><button class="btn block" data-act="imp-do" style="margin-top:10px">Import ' + rows.filter(function (r) { return r.on; }).length + ' rows</button>', { type: 'import' });
+    var m = UI.imp, html = '<h3>Import from your sheet</h3>', n = 0;
+    if (m.generic) {
+      html += '<p class="small muted" style="margin-top:0">' + m.generic.length + ' rows found. Rows with the same name as one of your assets or debts update it; the rest are added as new.</p><div class="card flat">' +
+        m.generic.map(function (r, i) {
+          var what = r.match ? 'Updates "' + esc(r.label) + '"' : 'New ' + (r.type === 'debt' ? 'debt · ' + groupName(DEBT_GROUPS, r.group) : 'asset · ' + groupName(ASSET_GROUPS, r.group));
+          if (r.coins) what += ' · <b>looks like coins or grams</b>. Use the Assets tab layout (Amount, Currency, Rate) for these';
+          if (r.on) n++;
+          return impRow(r.on, 'imp-toggle', i, esc(r.label), what, curStr(r.amount, r.currency));
+        }).join('') + '</div>';
+    } else {
+      html += '<p class="small muted" style="margin-top:0">Found in this file. Untick anything you do not want.</p><div class="card flat">';
+      if (m.inst) {
+        var tot = m.inst.reduce(function (a, it) { return a + instOwed(it); }, 0), had = D.inst.filter(function (x) { return x.src === 'sheet'; }).length;
+        html += impRow(m.instOn, 'imp-flag', 'instOn', 'Installments: ' + m.inst.length + ' lines', egpStr(tot, 0) + ' still owed from this month on' + (had ? ' · replaces the ' + had + ' lines from your last import' : '') + '. Lines you added by hand stay.');
+        if (m.instOn) n++;
+      }
+      if (m.sched) {
+        html += impRow(m.schedOn, 'imp-flag', 'schedOn', 'Month by month table: ' + m.sched.rows.length + ' months', esc(periodLabelKey(m.sched.rows[0].key)) + ' to ' + esc(periodLabelKey(m.sched.rows[m.sched.rows.length - 1].key)) + ' · ' + m.sched.accounts.map(esc).join(', '));
+        if (m.schedOn) n++;
+      }
+      if (m.income) { html += impRow(m.incomeOn, 'imp-flag', 'incomeOn', 'Income for ' + m.income.length + ' months', 'used in your Forecast'); if (m.incomeOn) n++; }
+      Object.keys(m.rates || {}).forEach(function (c) {
+        html += impRow(m.ratesOn, 'imp-flag', 'ratesOn', 'Rate: 1 ' + c + ' = ' + fmt(m.rates[c], 2) + ' EGP', 'now ' + fmt(rate(c), 2) + ' in the app');
+      });
+      if (m.goalUsd) html += impRow(m.goalOn, 'imp-flag', 'goalOn', 'Net worth goal $' + fmt(m.goalUsd, 0), 'shown on Net worth');
+      html += '</div>';
+      if (m.assets) {
+        html += '<div class="day-h">Assets</div><div class="card flat">' + m.assets.map(function (it, i) {
+          if (it.on) n++;
+          var amt = isUnit(it.currency) ? fmt(it.amount) + ' ' + unitName(it.currency) : curStr(it.amount, it.currency);
+          return impRow(it.on, 'imp-asset', i, esc(it.name), (it.match ? 'updates it' : 'new · ' + groupName(ASSET_GROUPS, it.group)) + (isUnit(it.currency) ? ' · ' + fmt(it.unitRate, 2) + ' EGP each' : '') + (it.easy ? ' · easy to sell' : ''), amt);
+        }).join('') + '</div>';
+      }
+    }
+    html += '<button class="btn block" data-act="imp-do" style="margin-top:10px">Import</button>';
+    openSheet(html, { type: 'import' });
   }
   function doImport() {
-    var n = 0;
-    UI.importRows.forEach(function (r) {
-      if (!r.on) return;
-      var it = r.match ? D.wealth.items.filter(function (x) { return x.id === r.match; })[0] : null;
-      if (!it) { it = { id: uid(), type: r.type, group: r.group, name: r.label, note: 'from sheet' }; D.wealth.items.push(it); }
-      it.amount = r.amount; it.currency = r.currency; it.updated = Date.now(); n++;
-    });
-    UI.importRows = null;
-    save(); closeSheet(); UI.wTab = 'worth'; render(); toast(n + ' updated from your sheet');
+    var m = UI.imp, n = 0, now = Date.now();
+    if (m.generic) {
+      m.generic.forEach(function (r) {
+        if (!r.on) return;
+        var it = r.match ? D.wealth.items.filter(function (x) { return x.id === r.match; })[0] : null;
+        if (!it) { it = { id: uid(), type: r.type, group: r.group, name: r.label, note: 'from sheet' }; D.wealth.items.push(it); }
+        it.amount = r.amount; it.currency = r.currency; it.updated = now; n++;
+      });
+      UI.wTab = 'worth';
+    } else {
+      if (m.ratesOn) Object.keys(m.rates || {}).forEach(function (c) { D.settings.rates[c] = m.rates[c]; });
+      if (m.goalOn && m.goalUsd) D.plan.nwGoalUsd = m.goalUsd;
+      if (m.inst && m.instOn) {
+        D.inst = D.inst.filter(function (x) { return x.src !== 'sheet'; }).concat(m.inst.map(function (it) { it.id = uid(); it.src = 'sheet'; return it; }));
+        n += m.inst.length; UI.wTab = 'inst';
+      }
+      if (m.sched && m.schedOn) { D.sched = { accounts: m.sched.accounts, rows: m.sched.rows, at: now }; n += m.sched.rows.length; UI.wTab = 'inst'; }
+      if (m.income && m.incomeOn) { m.income.forEach(function (r) { D.plan.incomeBy[r.key] = r.v; }); n += m.income.length; UI.wTab = 'forecast'; }
+      if (m.assets) {
+        // the empty starter lines you never filled in make way for your sheet's lines
+        D.wealth.items = D.wealth.items.filter(function (x) { return x.type !== 'asset' || x.updated || +x.amount > 0; });
+        m.assets.forEach(function (a) {
+          if (!a.on) return;
+          var it = a.match ? D.wealth.items.filter(function (x) { return x.id === a.match; })[0] : null;
+          if (!it) { it = { id: uid(), type: 'asset', group: a.group, name: a.name, note: 'from sheet' }; D.wealth.items.push(it); }
+          it.amount = a.amount; it.currency = a.currency; it.easy = a.easy; it.updated = now;
+          if (isUnit(a.currency)) it.unitRate = a.unitRate; else delete it.unitRate;
+          n++;
+        });
+        UI.wTab = 'worth';
+      }
+    }
+    UI.imp = null;
+    save(); closeSheet(); UI.tab = 'wealth'; render(); toast(n ? 'Imported from your sheet' : 'Nothing imported');
   }
   function pickSheet() {
     if (hasAndroid) { window.Android.pickSheetFile(); return; }
@@ -1687,7 +2117,7 @@
         D.bills = D.bills.filter(function (x) { return x.id !== sheetCtx.id; }); save(); closeSheet(); render(); break;
       case 'f-sel': UI.fSel = +el.dataset.i; render(); break;
       case 'edit-income': openIncomeForm(); break;
-      case 'save-income': { var iv = P.parseNumber(document.getElementById('p-income').value); D.plan.income = iv > 0 ? iv : 0; save(); closeSheet(); render(); toast('Saved'); break; }
+      case 'save-income': { var iv = P.parseNumber(document.getElementById('p-income').value), sv = P.parseNumber(document.getElementById('p-spend').value); D.plan.income = iv > 0 ? iv : 0; D.plan.spend = sv > 0 ? sv : 0; save(); closeSheet(); render(); toast('Saved'); break; }
       case 'add-goal': openGoalForm(null); break;
       case 'edit-goal': openGoalForm(D.goals.filter(function (x) { return x.id === el.dataset.id; })[0]); break;
       case 'save-goal': saveGoal(); break;
@@ -1695,12 +2125,31 @@
         var bought = el.dataset.bought === '1';
         if (!bought && el.dataset.confirm !== '1') { el.dataset.confirm = '1'; el.textContent = 'Tap again to delete'; break; }
         D.goals = D.goals.filter(function (x) { return x.id !== sheetCtx.id; }); save(); closeSheet(); render();
-        toast(bought ? 'Congrats! If you pay in installments, add it under Debts or Monthly.' : 'Deleted'); break;
+        toast(bought ? 'Congrats! If you pay in installments, add it in the Installments tab.' : 'Deleted'); break;
       }
       case 'edit-goal-pool': openGoalPool(); break;
       case 'save-goal-pool': { var gv = P.parseNumber(document.getElementById('g-pool').value); if (!(gv >= 0 && gv <= 100)) { toast('Use a number from 0 to 100'); break; } D.plan.goalSavingsPct = gv; save(); closeSheet(); render(); break; }
       case 'import-sheet': pickSheet(); break;
-      case 'imp-toggle': UI.importRows[+el.dataset.i].on = !UI.importRows[+el.dataset.i].on; openImportSheet(); break;
+      case 'imp-toggle': UI.imp.generic[+el.dataset.i].on = !UI.imp.generic[+el.dataset.i].on; openImportSheet(); break;
+      case 'imp-asset': UI.imp.assets[+el.dataset.i].on = !UI.imp.assets[+el.dataset.i].on; openImportSheet(); break;
+      case 'imp-flag': UI.imp[el.dataset.i] = !UI.imp[el.dataset.i]; openImportSheet(); break;
+      case 'inst-sel': UI.iSel = +el.dataset.i; render(); break;
+      case 'add-inst': openInstForm(null); break;
+      case 'edit-inst': openInstForm(D.inst.filter(function (x) { return x.id === el.dataset.id; })[0]); break;
+      case 'save-inst': saveInst(); break;
+      case 'pick-iacc': document.getElementById('i-acc').value = el.dataset.a; break;
+      case 'del-inst':
+        if (el.dataset.confirm !== '1') { el.dataset.confirm = '1'; el.textContent = 'Tap again to delete'; break; }
+        D.inst = D.inst.filter(function (x) { return x.id !== sheetCtx.id; }); save(); closeSheet(); render(); break;
+      case 'drop-sched': D.sched = null; save(); render(); toast('Using your list of installments'); break;
+      case 'edit-nwgoal': openNwGoal(); break;
+      case 'save-nwgoal': { var ng = P.parseNumber(document.getElementById('nw-goal').value); D.plan.nwGoalUsd = ng > 0 ? ng : 0; save(); closeSheet(); render(); break; }
+      case 'edit-month-income': openMonthIncome(el.dataset.k); break;
+      case 'save-month-income': {
+        var mi = document.getElementById('p-mincome').value.trim(), mv = P.parseNumber(mi);
+        if (!mi) delete D.plan.incomeBy[sheetCtx.key]; else if (mv >= 0) D.plan.incomeBy[sheetCtx.key] = mv; else { toast('Please type a number'); break; }
+        save(); closeSheet(); render(); break;
+      }
       case 'imp-do': doImport(); break;
       case 'month-sel': UI.monthSel = +el.dataset.i; render(); break;
       case 'go-wealth': UI.tab = 'wealth'; render(); window.scrollTo(0, 0); break;
