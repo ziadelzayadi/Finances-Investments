@@ -3,6 +3,8 @@
   'use strict';
   var P = window.SmsParser;
   var hasAndroid = typeof window.Android !== 'undefined';
+  // iPhone web version: SMS come from a text file the Shortcuts app writes (see iphone/ios.js).
+  var IOS = !hasAndroid && window.IOSApp ? window.IOSApp : null;
   var APP_VERSION = '1.0.7';  // shown in Settings (the installed version number comes from Android)
 
   // ---------- Colors (validated categorical palette, fixed order) ----------
@@ -42,7 +44,7 @@
   function defaultWealth() {
     return {
       targets: { stocks: 50, gold: 30, usd: 20 },
-      items: [
+      items: IOS ? [] : [
         { id: 'a1', type: 'asset', group: 'stocks', name: 'IBKR stocks', amount: 0, currency: 'USD' },
         { id: 'a2', type: 'asset', group: 'stocks', name: 'Thndr stocks', amount: 0, currency: 'EGP' },
         { id: 'a3', type: 'asset', group: 'gold', name: 'Gold', amount: 0, currency: 'EGP' },
@@ -273,7 +275,7 @@
   function renderHome() {
     if (!D.settings.onboarded) { view.innerHTML = welcomeHtml(); return; }
     var s = monthStats(UI.month);
-    var html = '';
+    var html = IOS ? iosImportCard() : '';
     D.settings.cards.forEach(function (c) {
       if (D.settings.hiddenCards.indexOf(c) >= 0) return;
       var f = CARD_RENDER[c]; if (f) html += f(s);
@@ -287,6 +289,7 @@
   }
 
   function welcomeHtml() {
+    if (IOS) return iosWelcomeHtml();
     var granted = hasAndroid && window.Android.hasSmsPermission();
     return '<div class="card welcome"><h1>Welcome to My Spending</h1>' +
       '<p>This app reads your CIB and NBE bank SMS on this phone and turns them into a spending dashboard.</p>' +
@@ -1926,6 +1929,7 @@
         return '<div class="toggle-row"><span>1 ' + c + ' =</span><span><input class="inline-input" inputmode="decimal" data-rate="' + c + '" value="' + (s.rates[c] || '') + '"> EGP</span></div>';
       }).join('') + '<button class="btn block" data-act="save-rates" style="margin-top:8px">Save rates</button></div>';
 
+    if (IOS) html += iosSmsCard(senders); else
     html += '<div class="card"><h2>Bank SMS</h2>' +
       (hasAndroid && !window.Android.hasSmsPermission() ? '<div class="warn-note">SMS access is off. <a href="#" data-act="ask-sms">Turn it on</a></div>' : '') +
       '<p class="small muted" style="margin-top:0">Senders that sent transaction messages. Switch off any that are not your bank.</p>' +
@@ -1945,13 +1949,13 @@
         '<span><button class="btn ghost small" data-act="card-up" data-i="' + i + '"' + (i === 0 ? ' disabled' : '') + '>▲</button> <button class="btn ghost small" data-act="card-down" data-i="' + i + '"' + (i === s.cards.length - 1 ? ' disabled' : '') + '>▼</button></span></div>';
     }).join('') + '</div>';
 
-    html += '<div class="card"><h2>Backup</h2><p class="small muted" style="margin-top:0">Your data lives only inside this app. If you uninstall it or change phones, it is gone unless you keep a backup file. Save one to Google Drive or Downloads now and then.</p>' +
+    html += '<div class="card"><h2>Backup</h2><p class="small muted" style="margin-top:0">' + (IOS ? 'Your data lives only on this iPhone, inside this Home Screen app. If you delete the app or change phones, it is gone unless you keep a backup file. Save one to Files (iCloud Drive) now and then.' : 'Your data lives only inside this app. If you uninstall it or change phones, it is gone unless you keep a backup file. Save one to Google Drive or Downloads now and then.') + '</p>' +
       '<div class="btns"><button class="btn small" data-act="backup">Save a backup file</button><button class="btn ghost small" data-act="restore">Restore from a file</button></div></div>';
 
-    html += '<div class="card"><h2>Privacy</h2><p class="small" style="margin:0">This app has no internet permission. It reads SMS only on this phone and stores everything in its own private storage. ' +
+    html += '<div class="card"><h2>Privacy</h2><p class="small" style="margin:0">' + (IOS ? 'This app never sends anything anywhere: the page blocks every network request. It reads only the bank messages your Shortcut saved on this iPhone and keeps everything on this phone. ' : 'This app has no internet permission. It reads SMS only on this phone and stores everything in its own private storage. ') +
       D.tx.length + ' transactions stored.</p><div class="btns"><button class="btn danger small" data-act="wipe">Erase all data in this app</button></div></div>';
     var ver = ''; try { ver = hasAndroid && window.Android.appVersion ? window.Android.appVersion() : ''; } catch (e) {}
-    html += '<p class="center tiny muted">My Spending · version ' + esc(ver || APP_VERSION) + '</p>';
+    html += '<p class="center tiny muted">My Spending · version ' + esc(ver || APP_VERSION) + (IOS ? ' · iPhone 1.0' : '') + '</p>';
     view.innerHTML = html;
   }
 
@@ -1984,8 +1988,12 @@
   function defaultSenderOn(address) { var b = P.senderBank(address); return b === 'CIB' || b === 'NBE'; }
 
   function scan(full) {
+    if (IOS) return 0;   // the iPhone has no SMS inbox to read: messages are imported from the Shortcut's file
     var since = full ? 0 : (D.settings.lastSmsDate || 0);
-    var msgs = readSmsSince(since);
+    return addMsgs(readSmsSince(since), full);
+  }
+
+  function addMsgs(msgs, full, newList) {
     var have = {};
     D.tx.forEach(function (t) { if (t.smsId != null) have[t.smsId] = 1; });
     if (full) Object.keys(D.senders).forEach(function (a) { D.senders[a].count = 0; });
@@ -1995,16 +2003,19 @@
       var r = P.parseSms(m.body, m.address, m.date);
       if (!r) return;
       var a = m.address || 'Unknown';
-      if (!D.senders[a]) D.senders[a] = { on: defaultSenderOn(a), count: 0 };
+      if (IOS && (have['s' + m.id] || (D.seenSms && D.seenSms['s' + m.id]))) return;   // already added from an earlier import
+      if (!D.senders[a]) D.senders[a] = { on: IOS ? true : defaultSenderOn(a), count: 0 };
       D.senders[a].count++;
       var key = 's' + m.id;
-      if (have[key]) return;
+      if (have[key] || (D.seenSms && D.seenSms[key])) return;
+      if (IOS) { D.seenSms = D.seenSms || {}; D.seenSms[key] = 1; }
       var t = {
         id: key, smsId: key, sender: a, raw: m.body, date: m.date, dir: r.dir, amount: r.amount, currency: r.currency,
         merchant: r.merchant, bank: r.bank, card: r.card, cardType: r.cardType, kind: r.kind, cat: null
       };
       t.cat = autoCat(t);
       D.tx.push(t); have[key] = 1;
+      if (newList) newList.push(t);
       if (D.senders[a].on !== false) added++;
     });
     D.settings.lastSmsDate = maxDate;
@@ -2069,6 +2080,7 @@
     var d = new Date();
     var name = 'my-spending-backup-' + d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2) + '.json';
     if (hasAndroid) window.Android.exportBackup(json, name);
+    else if (IOS) IOS.saveFile(json, name, function (ok) { if (ok) toast('Backup ready'); });
     else {
       var a = document.createElement('a');
       a.href = URL.createObjectURL(new Blob([json], { type: 'application/json' }));
@@ -2077,9 +2089,129 @@
   }
   function restore() {
     if (hasAndroid) { window.Android.importBackup(); return; }
+    if (IOS) { IOS.pickText(function (txt) { if (txt != null) window.onImportDone(txt); }); return; }
     var i = document.createElement('input'); i.type = 'file';
     i.onchange = function () { var r = new FileReader(); r.onload = function () { window.onImportDone(r.result); }; r.readAsText(i.files[0]); };
     i.click();
+  }
+
+  // ---------- iPhone: messages from the Shortcut ----------
+  function iosWelcomeHtml() {
+    return '<div class="card welcome"><h1>Welcome to My Spending</h1>' +
+      '<p>Your bank SMS become a spending dashboard. iPhones do not let apps read messages, so a small Shortcut on this iPhone saves each bank SMS for this app.</p>' +
+      '<div class="ok-note">Private by design: nothing ever leaves your phone. The page blocks every internet request.</div>' +
+      '<ol class="small"><li>Set up the Shortcut once (about 5 minutes).</li><li>Tap <b>Add new bank messages</b> on Home whenever you like.</li><li>Sort each place into a category once. The app remembers it.</li></ol>' +
+      (IOS.standalone ? '' : '<div class="warn-note">First add this page to your Home Screen: tap <b>Share</b> › <b>Add to Home Screen</b>, then open My Spending from the Home Screen. Data saved here in Safari stays in Safari.</div>') +
+      '<button class="btn block" data-act="ios-guide">Set up the Shortcut</button>' +
+      '<div class="btns"><button class="btn ghost block" data-act="ios-start">Start (I did the Shortcut)</button></div>' +
+      '<div class="btns"><button class="btn ghost block" data-act="restore">Restore from a backup file</button></div>' +
+      '</div>';
+  }
+
+  function iosSmsCard(senders) {
+    var last = D.settings.lastImport ? new Date(D.settings.lastImport) : null;
+    return '<div class="card"><h2>Bank SMS</h2>' +
+      '<p class="small muted" style="margin-top:0">Your Shortcut saves each bank SMS in <b>' + esc(IOS.FILE_NAME) + '</b> (Files › iCloud Drive › Shortcuts). Pick that file to add the new ones. Messages you already have are skipped.</p>' +
+      (last ? '<p class="tiny muted">Last added: ' + esc(dayLabel(last.getTime())) + ' ' + timeLabel(last.getTime()) + '</p>' : '') +
+      '<div class="btns"><button class="btn small" data-act="ios-import">Add new bank messages</button><button class="btn ghost small" data-act="ios-paste">Paste an SMS</button></div>' +
+      '<div class="btns"><button class="btn ghost small" data-act="ios-guide">How to set up the Shortcut</button></div>' +
+      (senders.length ? '<p class="small muted">Banks found. Switch off any you do not want counted.</p>' + senders.map(function (a) {
+        return '<label class="toggle-row"><span>' + esc(a) + ' <span class="muted small">· ' + D.senders[a].count + ' transactions</span></span><input type="checkbox" data-sender="' + esc(a) + '"' + (D.senders[a].on !== false ? ' checked' : '') + ' style="width:22px;height:22px"></label>';
+      }).join('') : '') + '</div>';
+  }
+
+  function iosImportCard() {
+    return '<div class="card ios-import"><div class="row"><div class="grow"><b>Bank messages</b><div class="tiny muted">' +
+      (D.settings.lastImport ? 'Last added ' + esc(dayLabel(D.settings.lastImport)) + ' ' + timeLabel(D.settings.lastImport) : 'Pick the file your Shortcut fills') + '</div></div></div>' +
+      '<div class="btns"><button class="btn" data-act="ios-import">Add new bank messages</button><button class="btn ghost" data-act="ios-paste">Paste</button></div></div>';
+  }
+
+  function iosAdd(msgs) {
+    var newList = [];
+    var before = D.settings.lastSmsDate;
+    var n = addMsgs(msgs, false, newList);
+    D.settings.lastSmsDate = before;  // not used on iPhone
+    D.settings.lastImport = Date.now();
+    if (!D.settings.onboarded) D.settings.onboarded = true;
+    saveNow();
+    var u = unsortedCount();
+    render();
+    var alerts = budgetAlerts(newList);
+    if (alerts) openSheet(alerts);
+    else toast(n ? n + ' new transaction' + (n > 1 ? 's' : '') + ' added' + (u ? ' · ' + u + ' to sort' : '') : 'No new bank transactions');
+    return n;
+  }
+
+  function iosImportFile() {
+    IOS.pickText(function (txt, name) {
+      if (txt == null) return;
+      if (/^\s*\{/.test(txt) && /"my-spending"/.test(txt)) { window.onImportDone(txt); return; }
+      var msgs = IOS.parseFile(txt);
+      if (!msgs.length) { toast('No messages in that file'); return; }
+      iosAdd(msgs);
+    });
+  }
+
+  function iosOpenPaste() {
+    openSheet('<h3>Paste a bank SMS</h3><p class="small muted" style="margin-top:0">In Messages, touch and hold the bank SMS › Copy. Then paste it here. For several, leave an empty line between them.</p>' +
+      '<textarea id="ios-paste" rows="7" style="width:100%;font-size:16px" dir="auto"></textarea>' +
+      '<div class="btns"><button class="btn" data-act="ios-paste-save">Add</button><button class="btn ghost" data-act="close-sheet">Cancel</button></div>');
+  }
+  function iosPasteSave() {
+    var txt = (document.getElementById('ios-paste') || {}).value || '';
+    var msgs = IOS.parsePasted(txt);
+    if (!msgs.length) { toast('Nothing to add'); return; }
+    closeSheet();
+    iosAdd(msgs);
+  }
+
+  // After new messages arrive: which spending categories are now over (or close to) their monthly target?
+  function budgetAlerts(newList) {
+    if (!newList || !newList.length) return '';
+    var key = periodKey(Date.now());
+    var touched = {};
+    newList.forEach(function (t) { if (t.cat && periodKey(t.date) === key) touched[t.cat] = 1; });
+    var s = monthStats(key), over = [], near = [];
+    _avgMemo = {};
+    Object.keys(touched).forEach(function (id) {
+      var c = catById(id), tg = catTarget(c, key), v = s.byCat[id] || 0;
+      if (!tg.v) return;
+      if (v > tg.v) over.push([c, v, tg]); else if (v >= tg.v * 0.9) near.push([c, v, tg]);
+    });
+    if (!over.length && !near.length) return '';
+    function row(x) {
+      return '<div class="toggle-row"><span><span class="sw" style="background:' + x[0].color + '"></span> ' + esc(x[0].name) + '</span><span><b>' + egpStr(x[1], 0) + '</b> <span class="muted small">of ' + egpStr(x[2].v, 0) + '</span></span></div>';
+    }
+    return '<h3>' + (over.length ? 'Over budget this month' : 'Close to your budget') + '</h3>' +
+      '<p class="small muted" style="margin-top:0">' + newList.length + ' new transaction' + (newList.length > 1 ? 's' : '') + ' added.</p>' +
+      (over.length ? '<div class="warn-note">' + over.length + ' categor' + (over.length > 1 ? 'ies are' : 'y is') + ' over the monthly target.</div>' + over.map(row).join('') : '') +
+      (near.length ? '<p class="small"><b>Above 90%:</b></p>' + near.map(row).join('') : '') +
+      '<div class="btns"><button class="btn" data-act="close-sheet">OK</button></div>';
+  }
+
+  function iosGuide() {
+    var f = esc(IOS.FILE_NAME);
+    openSheet('<h3>Set up the Shortcut (once)</h3>' +
+      '<p class="small muted" style="margin-top:0">This copies each bank SMS into a file on your iPhone. Free, and nothing is sent anywhere. If a step looks a little different on your iPhone, look for the same words.</p>' +
+      '<p class="small"><b>A. Make the automation</b></p><ol class="small">' +
+      '<li>Open the <b>Shortcuts</b> app › <b>Automation</b> tab at the bottom › <b>+</b> (or <b>New Automation</b>).</li>' +
+      '<li>Choose <b>Message</b>.</li>' +
+      '<li>Tap <b>Message Contains</b> and type <b>المتاح</b> (the word "available" in your bank SMS).</li>' +
+      '<li>Choose <b>Run Immediately</b>, then <b>Next</b>.</li>' +
+      '<li>Tap <b>New Blank Automation</b>.</li></ol>' +
+      '<p class="small"><b>B. Add one action</b></p><ol class="small">' +
+      '<li>In <b>Search Actions</b> type <b>Append to Text File</b> and tap it.</li>' +
+      '<li>Tap the blue <b>Text</b> word and type <b>#SMS</b> and a space.</li>' +
+      '<li>Above the keyboard tap <b>Current Date</b>. Then tap the blue Current Date › <b>Date Format</b> › <b>ISO 8601</b>, and close that box.</li>' +
+      '<li>Tap right after the date, press <b>return</b> on the keyboard to start a new line, then tap <b>Shortcut Input</b> above the keyboard.</li>' +
+      '<li>Tap the blue <b>file name</b> and type <b>' + f + '</b>. Leave <b>Make New Line</b> on.</li>' +
+      '<li>Tap <b>Done</b>.</li></ol>' +
+      '<div class="sms-raw" dir="ltr">Append <b>#SMS</b> [Current Date]<br>[Shortcut Input]<br>to <b>' + f + '</b></div>' +
+      '<p class="small"><b>C. Make a second one</b> the same way with <b>Message Contains</b> = <b>حسابك</b> (catches transfers and money in). If your bank sends English SMS, add one more with <b>balance</b>. A message caught twice is only counted once.</p>' +
+      '<p class="small"><b>D. Use it</b></p><ol class="small"><li>When a bank SMS arrives, it is saved in Files › iCloud Drive › Shortcuts › ' + f + '.</li>' +
+      '<li>Open My Spending and tap <b>Add new bank messages</b>, then pick ' + f + '. It remembers the folder next time.</li></ol>' +
+      '<p class="tiny muted">Old SMS from before the Shortcut: copy and paste them with <b>Paste</b>.</p>' +
+      '<div class="btns"><button class="btn" data-act="close-sheet">Done</button></div>');
   }
 
   // ---------- Events ----------
@@ -2257,6 +2389,11 @@
         save(); toast(bad ? 'Some rates were not numbers and were skipped' : 'Rates saved'); render(); break;
       }
       case 'scan-new': doScan(false); break;
+      case 'ios-import': iosImportFile(); break;
+      case 'ios-paste': iosOpenPaste(); break;
+      case 'ios-paste-save': iosPasteSave(); break;
+      case 'ios-guide': iosGuide(); break;
+      case 'ios-start': D.settings.onboarded = true; save(); render(); break;
       case 'rescan-all': doScan(true); break;
       case 'card-up': case 'card-down': {
         var i = +el.dataset.i, j = act === 'card-up' ? i - 1 : i + 1, cs = D.settings.cards;
