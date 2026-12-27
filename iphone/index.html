@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<!-- Privacy: the page may load only its own files and can never send data anywhere. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>My Spending</title>
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="My Spending">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#0e3d7e">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="../sms-spending-app/app/src/main/assets/style.css">
+<link rel="stylesheet" href="ios.css">
+</head>
+<body class="ios">
+<header id="top">
+  <div class="month-bar">
+    <button class="icon-btn" data-act="month-prev" aria-label="Previous month">&#8249;</button>
+    <div id="month-label">&nbsp;</div>
+    <button class="icon-btn" data-act="month-next" aria-label="Next month">&#8250;</button>
+  </div>
+</header>
+<main id="view"></main>
+<nav id="tabs">
+  <button data-tab="home" class="on"><span class="ti">&#9673;</span>Home</button>
+  <button data-tab="tx"><span class="ti">&#8801;</span>Transactions<b id="sort-badge" hidden></b></button>
+  <button data-tab="cats"><span class="ti">&#9638;</span>Categories</button>
+  <button data-tab="wealth"><span class="ti">&#9670;</span>Wealth</button>
+  <button data-tab="settings"><span class="ti">&#9881;</span>Settings</button>
+</nav>
+<div id="sheet-wrap" hidden><div id="sheet-bg" data-act="close-sheet"></div><div id="sheet"></div></div>
+<div id="toast" hidden></div>
+<script src="ios.js"></script>
+<script src="../sms-spending-app/app/src/main/assets/parser.js"></script>
+<script src="../sms-spending-app/app/src/main/assets/app.js"></script>
+</body>
+</html>

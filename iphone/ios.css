@@ -1,0 +1,8 @@
+/* iPhone tweaks on top of the shared style.css */
+.toggle-row .sw { display: inline-block; vertical-align: middle; }
+.ios-import { background: var(--brand-soft); }
+.ios-import .btns { margin-top: 8px; }
+textarea { border: 1px solid var(--line); border-radius: 10px; padding: 10px; font-family: inherit; box-sizing: border-box; }
+/* iOS zooms into inputs smaller than 16px */
+input, select, textarea { font-size: 16px; }
+body.ios { -webkit-tap-highlight-color: transparent; }
